@@ -65,12 +65,7 @@ export class Viewport {
     this.onion = null;             // [{ canvas, alpha }] neighbouring animation frames (onion skin)
     this.onFrame = null;           // called at the start of every animation frame
 
-    const tile = document.createElement('canvas');
-    tile.width = tile.height = 16;
-    const t = tile.getContext('2d');
-    t.fillStyle = '#ffffff'; t.fillRect(0, 0, 16, 16);
-    t.fillStyle = '#d6d6d6'; t.fillRect(0, 0, 8, 8); t.fillRect(8, 8, 8, 8);
-    this.checker = this.ctx.createPattern(tile, 'repeat');
+    this.setChecker(8, false);
 
     new ResizeObserver(() => this.resize()).observe(canvas);
     this.resize();
@@ -124,10 +119,35 @@ export class Viewport {
     this.changed();
   }
 
+  // Transparency checkerboard: square size in screen px, light or dark.
+  setChecker(size = 8, dark = false) {
+    const tile = document.createElement('canvas');
+    tile.width = tile.height = size * 2;
+    const t = tile.getContext('2d');
+    t.fillStyle = dark ? '#3a3a3e' : '#ffffff'; t.fillRect(0, 0, size * 2, size * 2);
+    t.fillStyle = dark ? '#2c2c30' : '#d6d6d6'; t.fillRect(0, 0, size, size); t.fillRect(size, size, size, size);
+    this.checker = this.ctx.createPattern(tile, 'repeat');
+    this.needsDraw = true;
+  }
+
   upload(r) {
     if (!this.docCtx || r.w <= 0 || r.h <= 0) return;
-    this.engine.putOutput(this.docCtx, r);
+    if (this.displayFilter) {
+      // what's on screen is filtered (one channel, CMYK proof); the document itself isn't touched
+      const x = Math.max(0, r.x), y = Math.max(0, r.y);
+      const w = Math.min(this.engine.width, r.x + r.w) - x, h = Math.min(this.engine.height, r.y + r.h) - y;
+      if (w <= 0 || h <= 0) return;
+      const img = new ImageData(w, h), src = this.engine.outputPixels(), W = this.engine.width;
+      for (let row = 0; row < h; row++) { const o = ((y + row) * W + x) * 4; img.data.set(src.subarray(o, o + w * 4), row * w * 4); }
+      this.displayFilter(img.data);
+      this.docCtx.putImageData(img, x, y);
+    } else this.engine.putOutput(this.docCtx, r);
     this.needsDraw = true;
+  }
+
+  // Redraw the whole document through the display filter (after turning one on or off).
+  refreshDisplay() {
+    if (this.engine?.width) this.upload({ x: 0, y: 0, w: this.engine.width, h: this.engine.height });
   }
 
   // Called every animation frame: composite whatever changed, then redraw if needed.

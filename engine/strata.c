@@ -1237,6 +1237,91 @@ static inline void paint_over(u8 *p, float cr, float cg, float cb, float a) {
 }
 
 /*
+ * Sampled brush tips (presets, imported .abr brushes): a grayscale picture stamped instead of a
+ * circle. brush_tip_set copies the tip (255 = full paint); tip_dab stamps it centered on (cx, cy),
+ * `size` px across its longer side, turned by `angle` radians and squashed to `roundness` (0..1)
+ * across, sampled bilinearly. Same color / erase / selection rules as brush_dab.
+ */
+static float fsin(float x); /* below, with the other libm-free math */
+static u8 *tip_px;
+static int tip_w, tip_h;
+
+API(brush_tip_set)
+int brush_tip_set(const u8 *data, int w, int h) {
+  if (tip_px) { xfree(tip_px); tip_px = 0; tip_w = tip_h = 0; }
+  if (!data || w <= 0 || h <= 0) return 1;
+  tip_px = xalloc((usize)w * h);
+  if (!tip_px) return 0;
+  __builtin_memcpy(tip_px, data, (usize)w * h);
+  tip_w = w; tip_h = h;
+  return 1;
+}
+
+static inline float tip_sample(float u, float v) { /* u, v in tip pixels; 0 outside */
+  u -= 0.5f; v -= 0.5f;
+  int x0 = (int)__builtin_floorf(u), y0 = (int)__builtin_floorf(v);
+  float fx = u - x0, fy = v - y0, acc = 0.0f;
+  for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) {
+    int x = x0 + i, y = y0 + j;
+    if (x < 0 || y < 0 || x >= tip_w || y >= tip_h) continue;
+    float wgt = (i ? fx : 1.0f - fx) * (j ? fy : 1.0f - fy);
+    acc += wgt * tip_px[(usize)y * tip_w + x];
+  }
+  return acc * (1.0f / 255.0f);
+}
+
+API(tip_dab)
+void tip_dab(int id, float cx, float cy, float size, float angle, float roundness, int r, int g, int b,
+             float alpha, int erase) {
+  Layer *L = get_layer(id);
+  if (!L || !tip_px || alpha <= 0 || size < 0.5f) return;
+  alpha = clampf(alpha, 0.0f, 1.0f);
+  roundness = clampf(roundness, 0.05f, 1.0f);
+  float scale = size / (float)imax(tip_w, tip_h);         /* doc px per tip px (along the tip's x) */
+  float hw = tip_w * scale * 0.5f, hh = tip_h * scale * roundness * 0.5f;
+  float reach = __builtin_sqrtf(hw * hw + hh * hh) + 1.0f;
+  int x0 = imax((int)(cx - reach), 0), y0 = imax((int)(cy - reach), 0);
+  int x1 = imin((int)(cx + reach) + 1, doc_w), y1 = imin((int)(cy + reach) + 1, doc_h);
+  if (x0 >= x1 || y0 >= y1) return;
+  float ca = fsin(angle + 1.57079632f), sa = fsin(angle);
+  float inv = 1.0f / scale, invr = 1.0f / (scale * roundness);
+  float cr = r / 255.0f, cg = g / 255.0f, cb = b / 255.0f;
+
+  for (int ty = y0 / TILE; ty <= (y1 - 1) / TILE; ty++) {
+    for (int tx = x0 / TILE; tx <= (x1 - 1) / TILE; tx++) {
+      int t = ty * tiles_x + tx;
+      const u8 *mt = mask[t];
+      if (mask_live && !mt) continue;
+      if (erase && !L->tiles[t]) continue;
+      u8 *tile = writable(id, t, !erase);
+      if (!tile) continue;
+      dirty[t] = 1;
+      int px0 = tx * TILE, py0 = ty * TILE;
+      int ax = imax(x0, px0), ay = imax(y0, py0);
+      int bx = imin(x1, px0 + TILE), by = imin(y1, py0 + TILE);
+      for (int y = ay; y < by; y++) {
+        float dy = y + 0.5f - cy;
+        u8 *row = tile + ((y - py0) * TILE) * 4;
+        const u8 *mrow = mt ? mt + (y - py0) * TILE : 0;
+        for (int x = ax; x < bx; x++) {
+          float dx = x + 0.5f - cx;
+          /* into the tip's own frame: turn back by the angle, undo the squash and the scale */
+          float u = (dx * ca + dy * sa) * inv + tip_w * 0.5f;
+          float v = (-dx * sa + dy * ca) * invr + tip_h * 0.5f;
+          if (u < -1 || v < -1 || u > tip_w + 1 || v > tip_h + 1) continue;
+          float a = alpha * tip_sample(u, v);
+          if (mrow) a *= mrow[x - px0] * (1.0f / 255.0f);
+          if (a <= 0.002f) continue;
+          u8 *p = row + (x - px0) * 4;
+          if (erase) p[3] = to8(p[3] / 255.0f * (1.0f - a));
+          else paint_over(p, cr, cg, cb, a);
+        }
+      }
+    }
+  }
+}
+
+/*
  * One round brush dab. hardness 0..1, alpha 0..1 (flow).
  * erase != 0 removes alpha instead of painting color. Respects the selection.
  */

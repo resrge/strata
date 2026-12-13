@@ -1,5 +1,7 @@
 // Toolbar icons (24×24 SVG). Kept here so the toolbar can be built and re-labelled from JS.
 export const ICONS = {
+  "mixer": "<svg viewBox=\"0 0 24 24\"><path d=\"M20.7 3.3a1 1 0 0 0-1.4 0L10 12.6l1.4 1.4 9.3-9.3a1 1 0 0 0 0-1.4z\"/><path d=\"M8.6 13.4c-1.9 0-3.4 1.5-3.4 3.4 0 1.3-1.1 2-2.2 2.2 1 1.2 2.6 2 4.4 2 2.5 0 4.6-2 4.6-4.6 0-1.6-1.5-3-3.4-3z\" opacity=\".55\"/><circle cx=\"17.5\" cy=\"17.5\" r=\"3\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\"/></svg>",
+  "remove": "<svg viewBox=\"0 0 24 24\"><path d=\"M14.6 3.3 20.7 9.4 11 19.1H5.6L3.3 16.8z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linejoin=\"round\"/><path d=\"M8.2 9.7l6.1 6.1\"/><path d=\"M8.2 9.7l6.1 6.1\" stroke=\"currentColor\" stroke-width=\"1.7\"/><path d=\"M13 19.1h8\" stroke=\"currentColor\" stroke-width=\"1.7\"/><path d=\"M18.5 1.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6z\"/></svg>",
   "pen": "<svg viewBox=\"0 0 24 24\"><path d=\"M12 2.5 18.5 11 15 21H9L5.5 11zM12 6.2l-4.4 5.3 2.6 7.5h3.6l2.6-7.5zM11.2 7.5h1.6v4.6a1.8 1.8 0 1 1-1.6 0z\"/></svg>",
   "direct": "<svg viewBox=\"0 0 24 24\"><path d=\"M6 2.5 18.5 14H12l3.4 6.8-2.6 1.2-3.3-6.9L6 19.5z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linejoin=\"round\"/></svg>",
   "shaperect": "<svg viewBox=\"0 0 24 24\"><rect x=\"4\" y=\"6\" width=\"16\" height=\"12\" rx=\"0.5\"/></svg>",

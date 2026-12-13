@@ -462,6 +462,19 @@ export class Engine {
   dab(id, x, y, radius, hardness, [r, g, b], alpha, erase = false) {
     this.x.brush_dab(id, x, y, radius, hardness, r, g, b, alpha, erase ? 1 : 0);
   }
+  // Sampled brush tip: tip = Uint8Array w*h (255 = full paint), set once per stroke.
+  setBrushTip(tip, w, h) {
+    if (!tip) return this.x.brush_tip_set(0, 0, 0);
+    const ptr = this.x.alloc(tip.length);
+    if (!ptr) throw new Error('Out of memory');
+    this.u8.set(tip, ptr);
+    const ok = this.x.brush_tip_set(ptr, w, h);
+    this.x.free(ptr);
+    if (!ok) throw new Error('Out of memory');
+  }
+  tipDab(id, x, y, size, angle, roundness, [r, g, b], alpha, erase = false) {
+    this.x.tip_dab(id, x, y, size, angle, roundness, r, g, b, alpha, erase ? 1 : 0);
+  }
   blurDab(id, x, y, radius, hardness, strength) {
     this.x.blur_dab(id, x, y, radius, hardness, strength);
   }

@@ -5,12 +5,18 @@ contextBridge.exposeInMainWorld('strata', {
   loadEngine: (variant) => ipcRenderer.invoke('engine:load', variant), // 'mt' = shared-memory build
   openFile: (kind) => ipcRenderer.invoke('file:open', kind), // kind: 'any' | 'image'
   saveAs: (bytes, name, kind) => ipcRenderer.invoke('file:saveAs', bytes, name, kind), // kind: 'project' | 'png'
+  brushesLoad: () => ipcRenderer.invoke('brushes:load'),
+  brushesSave: (json) => ipcRenderer.invoke('brushes:save', json),
   saveFile: (path, bytes) => ipcRenderer.invoke('file:save', path, bytes),
   confirmUnsaved: (name) => ipcRenderer.invoke('doc:confirmUnsaved', name), // 0 save, 1 don't save, 2 cancel
   setDirty: (dirty, name) => ipcRenderer.send('doc:dirty', dirty, name),
   closeWindow: () => ipcRenderer.send('win:close'),
   closeAck: () => ipcRenderer.send('win:close-ack'),
   menuCommands: () => ipcRenderer.invoke('menu:commands'),
+  setShortcuts: (overrides) => ipcRenderer.invoke('shortcuts:set', overrides),
+  appInfo: () => ipcRenderer.invoke('app:info'),
+  reportOpen: (url) => ipcRenderer.invoke('report:open', url),
+  reportSave: (text) => ipcRenderer.invoke('report:save', text),
   // Strata Link (Send to Metrr Studio / Cutline)
   linkWrite: (id, manifest, bytes) => ipcRenderer.invoke('link:write', id, manifest, bytes),
   linkForget: (id) => ipcRenderer.invoke('link:forget', id),

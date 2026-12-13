@@ -1,9 +1,9 @@
 // Undo/redo stack. Each entry is { label, undo(), redo(), dispose() }.
 // Pixel edits hold an engine patch; layer-structure edits hold small snapshots.
 
-const LIMIT = 60;
 
 export class History {
+  static limit = 60; // Preferences › Performance › History states
   constructor(onChange) {
     this.entries = [];
     this.index = 0; // number of entries currently applied
@@ -13,7 +13,7 @@ export class History {
   push(entry) {
     for (const e of this.entries.splice(this.index)) e.dispose?.();
     this.entries.push(entry);
-    while (this.entries.length > LIMIT) this.entries.shift().dispose?.();
+    while (this.entries.length > History.limit) this.entries.shift().dispose?.();
     this.index = this.entries.length;
     this.onChange();
   }

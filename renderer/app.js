@@ -10,10 +10,15 @@ import { trimOff, clipToCanvas, mergeImages, shiftImage, renderAffine, renderTra
 import { encodeGif, encodeGifToFit } from './gif.js';
 import { TARGETS, PLATFORMS, targetsFor, defaultTarget, minDelay, limitFps, resizeImage, padSquare, reduceFrames, flashesPerSecond, checkExport, opaqueCorners, fileNameFor, formatBytes, trimRect } from './emotes.js';
 import { encodeApng, encodeApngToFit } from './apng.js';
-import { subjectMask, preloadSubjectModel } from './bgremove.js';
+import { subjectMask, inpaint, inpaintWindow, upscale, preloadModel } from './ai.js';
 import { TEMPLATES, TEMPLATE_GROUPS, QUICK_SIZES, geoPath, textProps, fxFrom, rgb as rgbHex, drawTemplatePreview } from './templates.js';
 import { DEFAULT_FX } from './effects.js';
 import { PRESETS as MOTIONS, planMotion } from './animate.js';
+import { CHANNELS, channelView, channelMask, colorRange, RANGE_PRESETS, proofPixels, buildProofLut, cmykPercent } from './color.js';
+import { decodeTiff, encodeTiff, decodePng16, encodePng16, pngInfo, tagPngSrgb, isTiff, isPng, embeddedProfile, isSrgbName } from './formats.js';
+import { detectSky, skyBottom, SKIES, paintSky, coverRect } from './sky.js';
+import { TIPS, TOUR, WORKSPACES, cleanWorkspace, accelFromEvent, accelLabel, normalizeAccel, shortcutOwner, validAccel, RESERVED, buildReport, issueUrl, redact } from './learn.js';
+import { BUILTIN_PRESETS, DYNAMICS, makeTip, dabParams, smoothStep, smoothingRadius, parseAbr, shrinkTip, tipToB64, tipFromB64 } from './brushes.js';
 import { Rulers, Snapper, drawGrid, drawGuides, drawSmartGuides, boxLines, UNITS, toUnit, fromUnit, formatUnit, pxPerUnit, niceStep } from './guides.js';
 import { FONTS, renderText, textBounds, layerNameFor, TextEditor } from './text.js';
 import { openLayerStyle, hasEffects } from './effects.js';
@@ -29,6 +34,30 @@ import {
 } from './paths.js';
 
 // Outside Electron (e.g. a plain browser for testing) fall back to fetch/downloads.
+const display = { channel: null, proof: false, gamut: false };
+
+// The last few hundred things that happened (warnings, errors, status messages), for Report a Problem.
+const appLog = [];
+const logLine = (kind, args) => {
+  const text = args.map((a) => (a instanceof Error ? `${a.message}${a.stack ? `\n${a.stack.split('\n').slice(1, 4).join('\n')}` : ''}` : typeof a === 'object' ? (() => { try { return JSON.stringify(a).slice(0, 300); } catch { return String(a); } })() : String(a))).join(' ');
+  appLog.push(`${new Date().toISOString().slice(11, 19)} ${kind} ${text}`.slice(0, 600));
+  if (appLog.length > 300) appLog.splice(0, appLog.length - 300);
+};
+for (const k of ['warn', 'error']) { const orig = console[k].bind(console); console[k] = (...a) => { logLine(k, a); orig(...a); }; }
+addEventListener('error', (e) => logLine('uncaught', [e.error ?? e.message]));
+addEventListener('unhandledrejection', (e) => logLine('rejection', [e.reason]));
+
+// Preferences (Edit › Preferences). Kept in localStorage; main keeps its own copy of shortcuts.
+const PREF_DEFAULTS = {
+  colorProfiles: 'convert', // 'convert' to sRGB | 'ignore'
+  tips: true, tourDone: false, workspace: 'essentials', autosaveMinutes: 0.5, historySteps: 60,
+  aiPreload: false, checker: 'medium', checkerDark: false, tipsSeen: [], toolKeys: {},
+};
+const prefs = (() => {
+  try { return { ...PREF_DEFAULTS, ...JSON.parse(localStorage.getItem('strata.prefs.v1') ?? '{}') }; } catch { return { ...PREF_DEFAULTS }; }
+})();
+function savePrefs() { try { localStorage.setItem('strata.prefs.v1', JSON.stringify(prefs)); } catch { /* private mode */ } } // screen-only view: one channel, CMYK proof, gamut warning
+
 const api = window.strata ?? {
   loadEngine: (variant) => fetch(variant === 'mt' ? 'strata-mt.wasm' : 'strata.wasm').then((r) => r.arrayBuffer()),
   openFile: async () => null,
@@ -69,8 +98,9 @@ const state = {
   fg: [0, 0, 0],
   bg: [255, 255, 255],
   tools: {
-    brush: { size: 24, hardness: 80, flow: 100 },
-    eraser: { size: 48, hardness: 80, flow: 100 },
+    brush: { size: 24, hardness: 80, flow: 100, preset: 'hard-round', tip: null, ...DYNAMICS },
+    eraser: { size: 48, hardness: 80, flow: 100, preset: null, tip: null, ...DYNAMICS },
+    mixer: { size: 40, hardness: 60, flow: 100, wet: 50, load: 40, mix: 50, allLayers: false, preset: null, tip: null, ...DYNAMICS },
     blur: { size: 30, hardness: 50, strength: 50 },
     sharpen: { size: 30, hardness: 50, strength: 50 },
     smudge: { size: 30, hardness: 50, strength: 60 },
@@ -97,6 +127,7 @@ const state = {
     shapeline: { mode: 'shape', fillOn: true, fill: '#4a8dff', strokeOn: false, stroke: '#000000', strokeWidth: 3, weight: 6 },
     heal: { size: 30, hardness: 70, aligned: true, allLayers: false },
     spotheal: { size: 30, hardness: 60, allLayers: false },
+    remove: { size: 60, allLayers: false },
     patch: { allLayers: false },
     redeye: { size: 40, darken: 50 },
   },
@@ -142,6 +173,7 @@ async function startupHome() {
   const opened = await launchOpen;
   const recovered = (await api.recoveryList?.()) ?? [];
   if (recovered.length || (!opened && homePrefs.onStart)) showHome();
+  else maybeStartTour();
 }
 
 async function init() {
@@ -172,6 +204,10 @@ async function init() {
   api.onOpenFile?.((file) => openInTab(file));
   launchOpen = api.takeLaunchFile?.().then((f) => f && openInTab(f));
   bindTabs();
+  loadUserBrushes();
+  applyPrefs();
+  bindWorkspaces();
+  if (prefs.aiPreload) setTimeout(() => { preloadModel('isnet'); preloadModel('inpaint'); }, 10000);
   bindPalette();
   try { if (localStorage.getItem('strata.onion.v1') === '1') toggleOnion(true); } catch { /* storage off */ }
   bindUpdates();
@@ -180,9 +216,8 @@ async function init() {
   bindHome();
   selectTool('brush');
   startupHome();
-  setTimeout(() => { if (globalThis.crossOriginIsolated) preloadSubjectModel(); }, 15000);
   updateSwatches();
-  window.app = { state, get engine() { return engine; }, viewport, get history() { return history; }, runCommand, get docs() { return docs; }, switchDoc, closeDoc, openInTab, newTab, showHome, hideHome, newFromTemplate, recoverySave, removeBackground, selectSubject, get actions() { return actions; }, playAction, runBatch, showTab, documentBytes, newDocument, selectTool, openBytes, get tf() { return tf; }, applyTransform, cancelTransform, renderFrames, frameCommand, applyFrame, refreshTwitch, get tw() { return tw; }, get animPlay() { return animPlay; }, get textEdit() { return textEdit; }, commitText }; // for debugging & tests
+  window.app = { state, get engine() { return engine; }, viewport, get history() { return history; }, runCommand, get docs() { return docs; }, switchDoc, closeDoc, openInTab, newTab, showHome, hideHome, newFromTemplate, recoverySave, removeBackground, selectSubject, colorRangeDialog, setDisplay, get display() { return display; }, exportTiff, exportPng16, documentBytes: (f) => documentBytes(f), skyReplacement, upscaleCommand, aiFillHole, selectionHole, get userBrushes() { return userBrushes; }, applyPreset, get actions() { return actions; }, playAction, runBatch, showTab, documentBytes, newDocument, selectTool, openBytes, get tf() { return tf; }, applyTransform, cancelTransform, renderFrames, frameCommand, applyFrame, refreshTwitch, get tw() { return tw; }, get animPlay() { return animPlay; }, get textEdit() { return textEdit; }, commitText }; // for debugging & tests
 }
 
 /* ---------------------------------------------------------------- */
@@ -243,8 +278,26 @@ function newDocument(w, h, { background = 'white', name = 'Untitled', filePath =
   $('#status-size').textContent = `${w} × ${h} px`;
 }
 
+let decodeNote = ''; // what opening the last image changed (bit depth, colour profile)
+
 async function decodeImage(bytes) {
-  const bmp = await createImageBitmap(new Blob([bytes]));
+  bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  decodeNote = '';
+  const profile = embeddedProfile(bytes);
+  const foreign = profile && !isSrgbName(profile);
+  const notes = [];
+  if (isTiff(bytes) || (isPng(bytes) && pngInfo(bytes)?.depth === 16 && !pngInfo(bytes).interlace && (!foreign || prefs.colorProfiles === 'ignore'))) {
+    const img = isTiff(bytes) ? await decodeTiff(bytes) : await decodePng16(bytes);
+    if (img.depth === 16) notes.push('16-bit color brought into 8 bits (dithered, so gradients stay smooth)');
+    const p = img.profile ?? profile;
+    if (p && !isSrgbName(p)) notes.push(`its “${p}” color profile was kept as is (colors may look different from other apps)`);
+    decodeNote = notes.join(' · ');
+    return { w: img.w, h: img.h, data: img.data };
+  }
+  if (isPng(bytes) && pngInfo(bytes)?.depth === 16) notes.push('16-bit color brought into 8 bits');
+  if (foreign) notes.push(prefs.colorProfiles === 'ignore' ? `its “${profile}” color profile was ignored` : `converted from “${profile}” to sRGB`);
+  decodeNote = notes.join(' · ');
+  const bmp = await createImageBitmap(new Blob([bytes]), { colorSpaceConversion: prefs.colorProfiles === 'ignore' ? 'none' : 'default' });
   const { width: w, height: h } = bmp;
   const c = new OffscreenCanvas(w, h);
   const ctx = c.getContext('2d', { willReadFrequently: true });
@@ -336,7 +389,8 @@ async function openBytes(file) {
         },
       });
     }
-    flash(`Opened ${file.name}`);
+    flash(decodeNote ? `Opened ${file.name} — ${decodeNote}` : `Opened ${file.name}`);
+    decodeNote = '';
     return true;
   } catch (err) {
     flash(`Couldn't open ${file.name}: ${err.message}`);
@@ -575,8 +629,23 @@ async function documentBytes(format, quality = 90) {
     c.fillRect(0, 0, canvas.width, canvas.height);
     c.drawImage(viewport.docCanvas, 0, 0);
   }
-  const blob = await new Promise((res) => canvas.toBlob(res, format === 'jpeg' ? 'image/jpeg' : 'image/png', quality / 100));
-  return new Uint8Array(await blob.arrayBuffer());
+  if (format !== 'jpeg' && display.channel == null && !display.proof && !display.gamut) {
+    // (the screen canvas is already the document; with a display filter on, use the real pixels)
+  } else if (format !== 'jpeg') {
+    canvas = new OffscreenCanvas(engine.width, engine.height);
+    canvas.getContext('2d').putImageData(new ImageData(engine.outputPixels().slice(), engine.width, engine.height), 0, 0);
+  }
+  if (format === 'jpeg' && viewport.displayFilter) {
+    const c = canvas.getContext('2d');
+    c.fillStyle = '#fff'; c.fillRect(0, 0, canvas.width, canvas.height);
+    const t = new OffscreenCanvas(engine.width, engine.height);
+    t.getContext('2d').putImageData(new ImageData(engine.outputPixels().slice(), engine.width, engine.height), 0, 0);
+    c.drawImage(t, 0, 0);
+  }
+  const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: format === 'jpeg' ? 'image/jpeg' : 'image/png', quality: quality / 100 })
+    : await new Promise((res) => canvas.toBlob(res, format === 'jpeg' ? 'image/jpeg' : 'image/png', quality / 100));
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return format === 'jpeg' ? bytes : tagPngSrgb(bytes);
 }
 
 const isDirty = () => (history.entries[history.index - 1] ?? null) !== savedEntry || !!activeDoc?.linksChanged;
@@ -596,7 +665,8 @@ function updateDirty() {
 }
 
 function updateTitle() {
-  api.setTitle(`${state.docName}${isDirty() ? ' *' : ''} @ ${Math.round(viewport.zoom * 100)}% — Strata`);
+  const shown = displayLabel();
+  api.setTitle(`${state.docName}${isDirty() ? ' *' : ''} @ ${Math.round(viewport.zoom * 100)}%${shown ? ` (${shown})` : ''} — Strata`);
   renderTabs();
 }
 
@@ -1118,14 +1188,15 @@ async function linksDialog() {
 // change (and again after later changes). A clean exit or closing the document deletes the copy;
 // copies left over at startup came from a session that ended badly, and Home offers them back.
 
-const RECOVERY_DELAY = 30000;
+const recoveryDelay = () => Math.max(15000, (prefs.autosaveMinutes || 0.5) * 60000); // Preferences › General
 let recoveryTimer = null;
 let recoveryBusy = false;
 
 function recoveryTouched() {
   if (!activeDoc || !api.recoveryWrite) return;
   activeDoc.recoveryDirty = true;
-  recoveryTimer ??= setTimeout(recoverySave, RECOVERY_DELAY);
+  if (prefs.autosaveMinutes === 0) return; // turned off
+  recoveryTimer ??= setTimeout(recoverySave, recoveryDelay());
 }
 
 async function recoverySave() {
@@ -1201,6 +1272,13 @@ async function showHome() {
 function hideHome() {
   $('#home').hidden = true;
   document.body.classList.remove('home');
+  maybeStartTour();
+}
+
+// First run: a short tour once the first document is on screen.
+function maybeStartTour() {
+  if (prefs.tourDone || tourEl) return;
+  setTimeout(() => { if (!prefs.tourDone && !tourEl && $('#home').hidden && !document.querySelector('dialog[open]')) startTour(); }, 900);
 }
 
 function renderHomeTemplates() {
@@ -2090,6 +2168,8 @@ async function runCommand(cmd) {
     case 'new-adj-menu': return openAdjustmentMenu();
     case 'canvas-size': return canvasSizeDialog();
     case 'trim-content': return trimDocumentToContent();
+    case 'upscale-ai': return upscaleCommand();
+    case 'sky-replace': return skyReplacement();
     case 'image-size': return imageSizeDialog();
     case 'crop-selection': {
       const b = engine.selectionBounds();
@@ -2131,6 +2211,25 @@ async function runCommand(cmd) {
     case 'mask-load-sel': return loadSelectionFromMask();
     case 'select-all': return pixelEdit('Select All', () => engine.selectAll());
     case 'select-subject': return selectSubject();
+    case 'preferences': return openPreferences();
+    case 'tour': return startTour();
+    case 'tips-toggle': prefs.tips = !prefs.tips; savePrefs(); api.setMenuChecks?.({ 'tips-toggle': prefs.tips }); return flash(prefs.tips ? 'Tool tips on' : 'Tool tips off');
+    case 'report-problem': return reportProblem();
+    case 'workspace-essentials': case 'workspace-photo': case 'workspace-painting': case 'workspace-streamer':
+      return applyWorkspace(WORKSPACES.find((w) => w.id === cmd.slice(10)));
+    case 'workspace-save': return saveWorkspace();
+    case 'workspace-manage': return manageWorkspaces();
+    case 'show-layers': return $('#layers-panel')?.scrollIntoView();
+    case 'show-history': case 'show-channels': case 'show-paths': case 'show-actions': return showTab(cmd.slice(5));
+    case 'color-range': return colorRangeDialog();
+    case 'proof-colors': return setDisplay({ proof: !display.proof });
+    case 'gamut-warning': return setDisplay({ gamut: !display.gamut });
+    case 'channel-rgb': return setDisplay({ channel: null });
+    case 'channel-r': return setDisplay({ channel: 0 });
+    case 'channel-g': return setDisplay({ channel: 1 });
+    case 'channel-b': return setDisplay({ channel: 2 });
+    case 'export-tiff': return exportTiff();
+    case 'export-png16': return exportPng16();
     case 'remove-bg': return removeBackground();
     case 'animate': return animateLayerDialog();
     case 'command-search': return openPalette();
@@ -2193,6 +2292,10 @@ async function runCommand(cmd) {
 const slider = (key, label, min, max, unit = '', maxInput = max) => ({ type: 'slider', key, label, min, max, unit, maxInput });
 const check = (key, label) => ({ type: 'check', key, label });
 const MODES = { type: 'modes' };
+const BRUSH_PICK = { type: 'brushpick' };
+const PRESSURE_OPTS = [check('pressureSize', 'Pen: size'), check('pressureOpacity', 'Pen: opacity')];
+const BRUSH_OPTS = [slider('size', 'Size', 1, 500, 'px', 2500), slider('hardness', 'Hardness', 0, 100, '%'), slider('flow', 'Flow', 1, 100, '%'),
+  slider('smoothing', 'Smoothing', 0, 100, '%'), ...PRESSURE_OPTS];
 const SHAPE_HINT = 'Drag to draw · Shift for a square / circle · Alt draws from the center · with a shape layer selected, the colors here change it';
 function shapeOpts(...extra) {
   return [
@@ -2205,20 +2308,21 @@ function shapeOpts(...extra) {
 const SHAPE_TOOLS = ['shaperect', 'shaperound', 'shapeellipse', 'shapepolygon', 'shapeline'];
 const PATH_TOOLS = ['pen', 'direct', ...SHAPE_TOOLS];
 const SUBJECT_BUTTON = { type: 'button', cmd: 'select-subject', label: 'Select Subject', title: 'Select the main subject of the image automatically' };
-const PAINT_TOOLS = ['brush', 'eraser', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'clone', 'heal', 'spotheal', 'redeye', 'quicksel'];
+const PAINT_TOOLS = ['brush', 'mixer', 'eraser', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'clone', 'heal', 'spotheal', 'redeye', 'quicksel'];
 const RETOUCH = ['sharpen', 'smudge', 'dodge', 'burn', 'clone', 'heal', 'spotheal'];
 const SOURCE_TOOLS = ['clone', 'heal']; // Alt-click sets where they copy from
 
 // Toolbar layout: one button per group; right-click or press-and-hold a button for the others.
 const TOOLBAR = [
   ['move'], ['marquee', 'ellipse'], ['lasso', 'polylasso'], ['quicksel', 'wand'], ['crop'], '-',
-  ['spotheal', 'heal', 'patch', 'redeye'], ['brush'], ['clone'], ['eraser', 'magiceraser'], ['blur', 'sharpen', 'smudge'], ['dodge', 'burn'], ['bucket', 'gradient'], ['text'], ['pen'], ['direct'], ['shaperect', 'shaperound', 'shapeellipse', 'shapepolygon', 'shapeline'], ['eyedropper'], '-',
+  ['spotheal', 'remove', 'heal', 'patch', 'redeye'], ['brush', 'mixer'], ['clone'], ['eraser', 'magiceraser'], ['blur', 'sharpen', 'smudge'], ['dodge', 'burn'], ['bucket', 'gradient'], ['text'], ['pen'], ['direct'], ['shaperect', 'shaperound', 'shapeellipse', 'shapepolygon', 'shapeline'], ['eyedropper'], '-',
   ['hand'], ['zoom'],
 ];
 const TOOL_KEYS = {
-  move: 'V', marquee: 'M', ellipse: 'M', lasso: 'L', polylasso: 'L', wand: 'W', quicksel: 'W', crop: 'C', brush: 'B', eraser: 'E', magiceraser: 'E',
+  move: 'V', marquee: 'M', ellipse: 'M', lasso: 'L', polylasso: 'L', wand: 'W', quicksel: 'W', crop: 'C', brush: 'B', mixer: 'B', remove: 'J', eraser: 'E', magiceraser: 'E',
   spotheal: 'J', heal: 'J', patch: 'J', redeye: 'J', clone: 'S', blur: 'R', sharpen: 'R', smudge: 'R', dodge: 'O', burn: 'O', bucket: 'G', gradient: 'G', text: 'T', pen: 'P', direct: 'A', shaperect: 'U', shaperound: 'U', shapeellipse: 'U', shapepolygon: 'U', shapeline: 'U', eyedropper: 'I', hand: 'H', zoom: 'Z',
 };
+const TOOL_KEYS_DEFAULT = { ...TOOL_KEYS };
 const groupOf = (tool) => TOOLBAR.find((g) => Array.isArray(g) && g.includes(tool));
 const CROP_RATIOS = [['free', 'Free ratio'], ['orig', 'Original'], ['1:1', '1:1 (Square)'], ['4:3', '4:3'], ['3:4', '3:4'], ['3:2', '3:2'], ['2:3', '2:3'],
   ['16:9', '16:9'], ['9:16', '9:16'], ['4:5', '4:5'], ['5:4', '5:4'], ['2:1', '2:1']];
@@ -2235,8 +2339,11 @@ const TOOLS = {
   wand: { name: 'Magic Wand', opts: [MODES, slider('tolerance', 'Tolerance', 0, 255), check('contiguous', 'Contiguous'), check('allLayers', 'Sample all layers'), SUBJECT_BUTTON], hint: 'Click to select similar colors' },
   quicksel: { name: 'Quick Selection', opts: [MODES, slider('size', 'Size', 1, 500, 'px', 2500), check('allLayers', 'Sample all layers'), SUBJECT_BUTTON],
     hint: 'Paint over what you want — the selection grows to its edges · keep painting to add · Alt-paint removes · [ ] size' },
-  brush: { name: 'Brush', opts: [slider('size', 'Size', 1, 500, 'px', 2500), slider('hardness', 'Hardness', 0, 100, '%'), slider('flow', 'Flow', 1, 100, '%')], hint: '[ ] size · Shift+[ ] hardness · Shift-click: straight line · Alt-click picks color' },
-  eraser: { name: 'Eraser', opts: [slider('size', 'Size', 1, 500, 'px', 2500), slider('hardness', 'Hardness', 0, 100, '%'), slider('flow', 'Flow', 1, 100, '%')], hint: '[ ] size · Shift+[ ] hardness · Shift-click: straight line' },
+  brush: { name: 'Brush', opts: [BRUSH_PICK, ...BRUSH_OPTS], hint: '[ ] size · Shift+[ ] hardness · Shift-click: straight line · Alt-click picks color' },
+  eraser: { name: 'Eraser', opts: [BRUSH_PICK, ...BRUSH_OPTS], hint: '[ ] size · Shift+[ ] hardness · Shift-click: straight line' },
+  mixer: { name: 'Mixer Brush', opts: [BRUSH_PICK, slider('size', 'Size', 1, 500, 'px', 2500), slider('wet', 'Wet', 0, 100, '%'), slider('load', 'Load', 0, 100, '%'),
+    slider('mix', 'Mix', 0, 100, '%'), slider('flow', 'Flow', 1, 100, '%'), check('allLayers', 'Sample all layers'), PRESSURE_OPTS[0], PRESSURE_OPTS[1]],
+    hint: 'Paints with the foreground color and blends it with what\'s already on the canvas · Wet: how much it picks up · Load: how much fresh paint · Mix: canvas vs. brush · Load 0 = smudge with a dry brush' },
   magiceraser: { name: 'Magic Eraser', opts: [slider('tolerance', 'Tolerance', 0, 255), check('antiAlias', 'Anti-alias'), check('contiguous', 'Contiguous'), check('allLayers', 'Sample all layers')], hint: 'Click a color to erase it and everything similar connected to it — e.g. a flat background · Shift+E toggles with the Eraser' },
   gradient: { name: 'Gradient', opts: [
     { type: 'select', key: 'type', label: '', options: [['0', 'Linear'], ['1', 'Radial'], ['2', 'Angle'], ['3', 'Reflected'], ['4', 'Diamond']] },
@@ -2268,6 +2375,8 @@ const TOOLS = {
     check('aligned', 'Aligned'), check('allLayers', 'Sample all layers')], hint: 'Alt-click a clean area, then paint over the flaw — the texture comes from the source, the color and light from around the flaw' },
   spotheal: { name: 'Spot Healing Brush', opts: [slider('size', 'Size', 1, 500, 'px', 2500), slider('hardness', 'Hardness', 0, 100, '%'),
     check('allLayers', 'Sample all layers')], hint: 'Paint over a blemish or speck — Strata finds a matching patch nearby and blends it in · make the brush a little bigger than the spot' },
+  remove: { name: 'Remove', opts: [slider('size', 'Size', 2, 800, 'px', 2500), check('allLayers', 'Sample all layers')],
+    hint: 'Paint over a person, object or text to remove it — Strata fills it in with on-device AI when you let go · cover the whole thing plus its shadow' },
   patch: { name: 'Patch', opts: [check('allLayers', 'Sample all layers')], hint: 'Draw around the area to fix (or use any selection), then drag it onto a clean area — the selection is healed from where you drop it' },
   redeye: { name: 'Red Eye', opts: [slider('size', 'Pupil size', 4, 400, 'px', 1000), slider('darken', 'Darken amount', 1, 100, '%')], hint: 'Click on a red pupil (set the pupil size a bit bigger than the pupil)' },
   hand: { name: 'Hand', hint: 'Drag to pan · Wheel zooms · Ctrl+0 fit · Ctrl+1 100%' },
@@ -2275,6 +2384,7 @@ const TOOLS = {
 };
 
 function selectTool(tool) {
+  setTimeout(() => maybeTip(tool), 250);
   if (tf) applyTransform();
   if (textEdit) commitText();
   if (poly && tool !== 'polylasso') cancelPoly();
@@ -2537,6 +2647,9 @@ function renderToolOptions() {
       html += `<label class="opt" title="${o.label}"><input type="color" data-key="${o.key}" value="${s[o.key]}"></label>`;
     } else if (o.type === 'button') {
       html += `<button class="btn" data-cmd-opt="${o.cmd}" title="${o.title}">${o.label}</button>`;
+    } else if (o.type === 'brushpick') {
+      const pr = findPreset(s.preset);
+      html += `<button class="btn brush-pick" data-brush-pick title="Brush presets, textured tips and .abr import"><canvas width="44" height="18"></canvas>${escapeHtml(pr?.name ?? 'Custom')} ▾</button>`;
     } else if (o.type === 'slider') {
       html += `<label class="opt">${o.label}
         <input type="range" data-key="${o.key}" min="${o.min}" max="${o.max}" value="${s[o.key]}">
@@ -2563,6 +2676,11 @@ function renderToolOptions() {
     b.addEventListener('click', () => { b.blur(); runCommand(b.dataset.cmdOpt); }));
   el.querySelectorAll('[data-mode]').forEach((b) =>
     b.addEventListener('click', () => { state.selMode = Number(b.dataset.mode); renderToolOptions(); }));
+  const pick = el.querySelector('[data-brush-pick]');
+  if (pick) {
+    drawPresetStroke(pick.querySelector('canvas'), { ...s, ...(findPreset(s.preset) ?? {}) });
+    pick.addEventListener('click', () => { pick.blur(); openBrushPicker(pick); });
+  }
 }
 
 function setToolSetting(key, value, source) {
@@ -2639,6 +2757,7 @@ function dabAt(p, pressure) {
     return engine.toneDab(state.active, p.x, p.y, r, s.hardness / 100, drag.tool === 'burn', Number(s.range), (s.exposure / 100) * pressure);
   }
   if (drag.tool === 'blur') return engine.blurDab(state.active, p.x, p.y, r, s.hardness / 100, (s.strength / 100) * pressure);
+  if (drag.tool === 'brush' || drag.tool === 'eraser' || drag.tool === 'mixer') return brushDab(s, p, pressure);
   if (drag.tool === 'clone' || drag.tool === 'heal' || drag.tool === 'spotheal') {
     drag.path?.push(p.x, p.y, r);
     const alpha = drag.tool === 'clone' ? s.flow / 100 : 1;
@@ -2650,7 +2769,9 @@ function dabAt(p, pressure) {
 // Place dabs along the segment with even spacing, carrying leftover distance.
 function strokeTo(p, pressure) {
   const s = state.tools[drag.tool];
-  const spacing = Math.max(0.5, s.size * pressure * (['blur', 'sharpen', 'dodge', 'burn'].includes(drag.tool) ? 0.25 : 0.1));
+  const sizeP = s.pressureSize === false ? 1 : pressure;
+  const spacing = Math.max(0.5, s.size * sizeP * (['blur', 'sharpen', 'dodge', 'burn'].includes(drag.tool) ? 0.25 : s.spacing ?? 0.1));
+  drag.angle = Math.atan2(p.y - drag.last.y, p.x - drag.last.x);
   const { last } = drag;
   const dx = p.x - last.x, dy = p.y - last.y;
   const dist = Math.hypot(dx, dy);
@@ -2682,23 +2803,269 @@ function startStroke(p, e) {
     drag = { type: 'stroke', tool: 'smudge', last: p, carry: 0, mask };
     return;
   }
+  if (['brush', 'eraser', 'mixer'].includes(state.tool) && !mask) prepareBrush(state.tools[state.tool]);
   if (e.shiftKey && lastStrokeEnd) {
-    drag = { type: 'stroke', tool: state.tool, last: lastStrokeEnd, carry: 0, mask };
+    drag = { type: 'stroke', tool: state.tool, last: lastStrokeEnd, carry: 0, mask, target: p };
     strokeTo(p, pressure);
   } else {
-    drag = { type: 'stroke', tool: state.tool, last: p, carry: 0, mask };
+    drag = { type: 'stroke', tool: state.tool, last: p, carry: 0, mask, target: p };
     dabAt(p, pressure);
   }
+  drag.sm = { ...p };
+  drag.pressure = pressure;
+}
+
+// Smoothing: the brush follows the pointer on a "pulled string" (Smoothing % sets its length).
+function strokeMove(p, pressure) {
+  const s = state.tools[drag.tool];
+  drag.target = p;
+  drag.pressure = pressure;
+  if (!s?.smoothing || drag.mask && !['brush', 'eraser'].includes(drag.tool)) return strokeTo(p, pressure);
+  const np = smoothStep(drag.sm, p, smoothingRadius(s.smoothing, viewport.zoom));
+  if (np) { drag.sm = np; strokeTo(np, pressure); }
 }
 
 function endStroke() {
   const d = drag;
+  if (state.tools[drag.tool]?.smoothing && drag.target) strokeTo(drag.target, drag.pressure ?? 1); // catch up to where the pointer stopped
   const { tool, last, mask } = drag;
   drag = null;
   lastStrokeEnd = last;
   if (tool === 'smudge') engine.smudgeEnd();
   if (tool === 'clone' || tool === 'heal' || tool === 'spotheal') return endRetouch(tool, d);
   commitPixels((TOOLS[tool]?.name ?? 'Brush') + (mask ? ' (Mask)' : ''));
+}
+
+// ---- Brush presets, tips, Mixer Brush ----
+
+const userBrushes = { presets: [], tips: {} }; // saved to userData/brushes.json (or localStorage in a browser)
+const tipCache = new Map();
+let tipOnEngine = { engine: null, key: null };
+let dabRand = Math.random;
+
+const allPresets = () => [...BUILTIN_PRESETS, ...userBrushes.presets];
+const findPreset = (id) => allPresets().find((p) => p.id === id) ?? null;
+
+function tipFor(id) {
+  if (!id) return null;
+  if (tipCache.has(id)) return tipCache.get(id);
+  let tip = null;
+  if (id.startsWith('gen:')) tip = makeTip(id);
+  else if (id.startsWith('round:')) tip = roundTip(Number(id.slice(6)));
+  else if (userBrushes.tips[id]) tip = tipFromB64(userBrushes.tips[id]);
+  if (tip) tipCache.set(id, tip);
+  return tip;
+}
+
+// A round tip as an image (for round brushes that are squashed or turned).
+function roundTip(hardness) {
+  const S = 96, data = new Uint8Array(S * S), r = S / 2 - 1, inner = r * hardness / 100;
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const d = Math.hypot(x + 0.5 - S / 2, y + 0.5 - S / 2);
+    let a = Math.min(1, Math.max(0, r + 0.5 - d));
+    if (d > inner && r > inner) { const u = Math.min(1, (d - inner) / (r - inner)); a *= 1 - u * u * (3 - 2 * u); }
+    data[y * S + x] = Math.round(a * 255);
+  }
+  return { w: S, h: S, data };
+}
+
+// The tip a brush paints with, or null for the engine's plain round dab.
+const tipIdOf = (s) => s.tip ?? ((s.roundness ?? 100) < 100 ? `round:${s.hardness}` : null);
+
+function prepareBrush(s) {
+  dabRand = Math.random;
+  const id = tipIdOf(s);
+  if (!id) return;
+  if (tipOnEngine.engine === engine && tipOnEngine.key === id) return;
+  const tip = tipFor(id);
+  if (!tip) return;
+  engine.setBrushTip(tip.data, tip.w, tip.h);
+  tipOnEngine = { engine, key: id };
+}
+
+function brushDab(s, p, pressure) {
+  const d = dabParams(s, p.x, p.y, pressure, dabRand, drag.angle ?? 0);
+  const erase = drag.tool === 'eraser';
+  let color = state.fg;
+  if (drag.tool === 'mixer') {
+    color = mixerColor(s, d);
+    if (!color) return;
+    d.alpha *= drag.mixAlpha ?? 1;
+  }
+  if (tipIdOf(s)) return engine.tipDab(state.active, d.x, d.y, d.size, d.angle, d.roundness, color, d.alpha, erase);
+  engine.dab(state.active, d.x, d.y, d.size / 2, s.hardness / 100, color, d.alpha, erase);
+}
+
+// Mixer Brush: the brush holds paint (its "reservoir"); each dab picks up some of the canvas
+// under it (Wet), gets refilled with the foreground color (Load), and lays down a mix (Mix).
+function mixerColor(s, d) {
+  // sample the front half of the dab: the back half is mostly paint this stroke already laid down
+  const r = Math.max(1, Math.min(32, Math.round(d.size / 4)));
+  const ang = drag.angle ?? 0, ahead = d.size * 0.2;
+  const sx = d.x + Math.cos(ang) * ahead, sy = d.y + Math.sin(ang) * ahead;
+  const x0 = Math.max(0, Math.round(sx - r)), y0 = Math.max(0, Math.round(sy - r));
+  const w = Math.min(engine.width, Math.round(sx + r)) - x0, h = Math.min(engine.height, Math.round(sy + r)) - y0;
+  let pick = null, cover = 0;
+  if (w > 0 && h > 0) {
+    let px;
+    if (s.allLayers) {
+      const out = engine.outputPixels(), W = engine.width;
+      px = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) px.set(out.subarray(((y0 + y) * W + x0) * 4, ((y0 + y) * W + x0 + w) * 4), y * w * 4);
+    } else px = engine.readRect(state.active, x0, y0, w, h);
+    let R = 0, G = 0, B = 0, A = 0;
+    for (let i = 0; i < px.length; i += 4) { const a = px[i + 3]; R += px[i] * a; G += px[i + 1] * a; B += px[i + 2] * a; A += a; }
+    if (A > 0) { pick = [R / A, G / A, B / A]; cover = A / (255 * w * h); }
+  }
+  drag.res ??= s.load > 0 ? [...state.fg] : pick ? [...pick] : null;
+  if (!drag.res) return null;
+  const wet = s.wet / 100, load = s.load / 100, mix = s.mix / 100;
+  if (pick) for (let k = 0; k < 3; k++) drag.res[k] += (pick[k] - drag.res[k]) * wet * cover * 0.6; // pick up
+  for (let k = 0; k < 3; k++) drag.res[k] += (state.fg[k] - drag.res[k]) * load * 0.12;            // refill
+  const out = pick ? drag.res.map((v, k) => v + (pick[k] - v) * mix * wet * cover) : drag.res;
+  drag.mixAlpha = load > 0 ? 1 : Math.min(1, cover * 1.2); // a dry brush only moves what's there
+  return out.map((v) => Math.round(Math.min(255, Math.max(0, v))));
+}
+
+// A little S-shaped stroke showing what a preset paints like.
+function drawPresetStroke(canvas, b) {
+  if (!canvas) return;
+  const g = canvas.getContext('2d'), W = canvas.width, H = canvas.height;
+  g.clearRect(0, 0, W, H);
+  const tip = tipFor(b.tip ?? null);
+  const tipCanvas = tip ? (() => {
+    const c = new OffscreenCanvas(tip.w, tip.h), id = new ImageData(tip.w, tip.h);
+    for (let i = 0; i < tip.data.length; i++) { id.data[i * 4] = id.data[i * 4 + 1] = id.data[i * 4 + 2] = 230; id.data[i * 4 + 3] = tip.data[i]; }
+    c.getContext('2d').putImageData(id, 0, 0);
+    return c;
+  })() : null;
+  const size = Math.max(2, Math.min(H * 0.8, (b.size ?? 20) * 0.35 + 3));
+  const rnd = (() => { let x = 7; return () => ((x = (x * 16807) % 2147483647) / 2147483647); })();
+  const steps = Math.max(8, Math.round(W / Math.max(1, size * (b.spacing ?? 0.1))));
+  for (let i = 0; i <= Math.min(steps, 400); i++) {
+    const t = i / Math.min(steps, 400), x = 3 + t * (W - 6), y = H / 2 + Math.sin(t * Math.PI * 2) * (H / 2 - size / 2 - 1);
+    const pr = b.pressureSize || b.pressureOpacity ? Math.sin(t * Math.PI) * 0.8 + 0.2 : 1;
+    const d = dabParams({ ...b, size, flow: b.flow ?? 100 }, x, y, pr, rnd);
+    g.globalAlpha = Math.min(1, d.alpha * (tip ? 1 : 0.9));
+    if (tipCanvas) {
+      g.save(); g.translate(d.x, d.y); g.rotate(d.angle); g.scale(1, d.roundness);
+      g.drawImage(tipCanvas, -d.size / 2, -d.size / 2, d.size, d.size * tip.h / tip.w); g.restore();
+    } else {
+      const grd = g.createRadialGradient(d.x, d.y, 0, d.x, d.y, d.size / 2);
+      grd.addColorStop(0, '#e6e6e6'); grd.addColorStop(Math.max(0.01, (b.hardness ?? 80) / 100), '#e6e6e6'); grd.addColorStop(1, 'rgba(230,230,230,0)');
+      g.fillStyle = grd;
+      g.beginPath(); g.ellipse(d.x, d.y, d.size / 2, d.size / 2 * d.roundness, d.angle, 0, Math.PI * 2); g.fill();
+    }
+  }
+  g.globalAlpha = 1;
+}
+
+function applyPreset(tool, preset) {
+  const s = state.tools[tool];
+  const keep = tool === 'mixer' ? { wet: s.wet, load: s.load, mix: s.mix, allLayers: s.allLayers } : {};
+  Object.assign(s, DYNAMICS, { tip: null, hardness: 80, flow: 100 }, preset, keep, { preset: preset.id });
+  delete s.id; delete s.name;
+  tipOnEngine = { engine: null, key: null };
+  renderToolOptions();
+  updateBrushCursor();
+}
+
+function openBrushPicker(anchor) {
+  document.querySelector('.brush-picker')?.remove();
+  const tool = state.tool, s = state.tools[tool];
+  const pop = document.createElement('div');
+  pop.className = 'brush-picker';
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = `${r.left}px`;
+  pop.style.top = `${r.bottom + 4}px`;
+  const render = () => {
+    pop.innerHTML = `<div class="bp-list">${allPresets().map((p) => `<button class="bp-item${s.preset === p.id ? ' on' : ''}" data-preset="${p.id}" title="${escapeHtml(p.name)}${p.user ? ' (yours — right-click to rename or delete)' : ''}">
+        <canvas width="150" height="30"></canvas><span>${escapeHtml(p.name)}</span></button>`).join('')}</div>
+      <div class="bp-foot"><button data-bp="save">Save current as preset…</button><button data-bp="import">Import .abr…</button></div>`;
+    pop.querySelectorAll('[data-preset]').forEach((b) => drawPresetStroke(b.querySelector('canvas'), findPreset(b.dataset.preset)));
+  };
+  render();
+  pop.addEventListener('click', async (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.preset) { applyPreset(tool, findPreset(b.dataset.preset)); pop.remove(); return; }
+    if (b.dataset.bp === 'save') { pop.remove(); return saveBrushPreset(tool); }
+    if (b.dataset.bp === 'import') { pop.remove(); return importAbr(); }
+  });
+  pop.addEventListener('contextmenu', (e) => {
+    const b = e.target.closest('[data-preset]');
+    const p = b && findPreset(b.dataset.preset);
+    if (!p?.user) return;
+    e.preventDefault();
+    showMenu(e.clientX, e.clientY, [
+      { label: 'Rename…', run: async () => {
+        const name = await askName('Rename Brush', p.name);
+        if (name) { p.name = name.slice(0, 60); await saveUserBrushes(); render(); }
+      } },
+      { label: 'Delete', run: async () => {
+        userBrushes.presets = userBrushes.presets.filter((x) => x !== p);
+        if (p.tip && !userBrushes.presets.some((x) => x.tip === p.tip)) delete userBrushes.tips[p.tip];
+        await saveUserBrushes(); render();
+      } },
+    ]);
+  });
+  document.body.appendChild(pop);
+  setTimeout(() => document.addEventListener('pointerdown', function close(e) {
+    if (pop.contains(e.target) || e.target.closest('.ctx-menu')) return;
+    pop.remove();
+    document.removeEventListener('pointerdown', close, true);
+  }, true));
+}
+
+async function saveBrushPreset(tool) {
+  const s = state.tools[tool];
+  const name = await askName('Save Brush Preset', `${findPreset(s.preset)?.name ?? 'Brush'} copy`);
+  if (!name) return;
+  const keys = ['size', 'hardness', 'flow', 'tip', ...Object.keys(DYNAMICS), 'followStroke'];
+  const preset = { id: `user:${crypto.randomUUID()}`, name: name.slice(0, 60), user: true };
+  for (const k of keys) if (s[k] !== undefined) preset[k] = s[k];
+  userBrushes.presets.push(preset);
+  await saveUserBrushes();
+  s.preset = preset.id;
+  renderToolOptions();
+  flash(`Saved “${preset.name}”`);
+}
+
+async function importAbr() {
+  const file = await api.openFile('abr');
+  if (!file) return;
+  let tips;
+  try {
+    tips = parseAbr(new Uint8Array(file.bytes), baseName(file.name));
+  } catch (err) {
+    return flash(`Couldn't import ${file.name}: ${err.message}`);
+  }
+  for (const t of tips) {
+    const id = `tip:${crypto.randomUUID()}`;
+    const small = shrinkTip(t, 256);
+    userBrushes.tips[id] = tipToB64(small);
+    userBrushes.presets.push({ id: `user:${crypto.randomUUID()}`, name: t.name, user: true, tip: id, size: Math.min(500, Math.max(t.w, t.h)), hardness: 100, flow: 100, ...DYNAMICS, spacing: 0.25 });
+  }
+  await saveUserBrushes();
+  flash(`Imported ${tips.length} brush${tips.length === 1 ? '' : 'es'} from ${file.name} — pick them from the brush presets`);
+}
+
+async function loadUserBrushes() {
+  try {
+    const json = api.brushesLoad ? await api.brushesLoad() : localStorage.getItem('strata.brushes.v1');
+    if (!json) return;
+    const v = JSON.parse(json);
+    userBrushes.presets = Array.isArray(v.presets) ? v.presets.filter((p) => p && typeof p.id === 'string') : [];
+    userBrushes.tips = v.tips && typeof v.tips === 'object' ? v.tips : {};
+  } catch { /* start empty */ }
+}
+
+async function saveUserBrushes() {
+  const json = JSON.stringify(userBrushes);
+  try {
+    if (api.brushesSave) await api.brushesSave(json);
+    else localStorage.setItem('strata.brushes.v1', json);
+  } catch (err) { flash(`Couldn't save your brushes: ${err.message}`); }
 }
 
 // ---- Clone Stamp, Healing Brush, Spot Healing Brush ----
@@ -2783,10 +3150,843 @@ function finishQuickSelect() {
   quickSelVersion = engine.selectionVersion;
 }
 
+// ---- Remove tool (AI object removal) ----
+
+let removeBusy = null; // the stroke being filled in, kept on screen while the model runs
+
+function startRemove(p) {
+  if (removeBusy) return flash('Still removing the last one…');
+  const l = activeLayer();
+  if (!l || !isPixels(l) || l.text || l.shape) return flash('Pick a pixel layer (or turn on Sample all layers on an empty layer)');
+  if (state.maskEdit) return flash('The Remove tool works on pixels — click the layer thumbnail first');
+  drag = { type: 'remove', pts: [p.x, p.y], r: state.tools.remove.size / 2 };
+  viewport.requestDraw();
+}
+
+function drawRemoveStroke(ctx, d) {
+  const pts = d.pts, z = viewport.zoom;
+  ctx.save();
+  ctx.globalAlpha = removeBusy === d ? 0.35 + 0.15 * Math.sin(performance.now() / 180) : 0.5;
+  ctx.strokeStyle = ctx.fillStyle = '#ff3355';
+  ctx.lineWidth = d.r * 2 * z;
+  ctx.lineCap = ctx.lineJoin = 'round';
+  ctx.beginPath();
+  const a = viewport.toScreen(pts[0], pts[1]);
+  ctx.moveTo(a.x, a.y);
+  for (let i = 2; i < pts.length; i += 2) { const q = viewport.toScreen(pts[i], pts[i + 1]); ctx.lineTo(q.x, q.y); }
+  if (pts.length === 2) { ctx.arc(a.x, a.y, d.r * z, 0, Math.PI * 2); ctx.fill(); } else ctx.stroke();
+  ctx.restore();
+  if (removeBusy === d) requestAnimationFrame(() => viewport.requestDraw());
+}
+
+// The painted stroke as a hole mask over a box of the document.
+function removeHole(d, W, H) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < d.pts.length; i += 2) {
+    x0 = Math.min(x0, d.pts[i]); x1 = Math.max(x1, d.pts[i]); y0 = Math.min(y0, d.pts[i + 1]); y1 = Math.max(y1, d.pts[i + 1]);
+  }
+  const box = { x: Math.max(0, Math.floor(x0 - d.r - 1)), y: Math.max(0, Math.floor(y0 - d.r - 1)) };
+  box.w = Math.min(W, Math.ceil(x1 + d.r + 1)) - box.x;
+  box.h = Math.min(H, Math.ceil(y1 + d.r + 1)) - box.y;
+  if (box.w <= 0 || box.h <= 0) return null;
+  const c = new OffscreenCanvas(box.w, box.h), g = c.getContext('2d');
+  g.strokeStyle = g.fillStyle = '#fff';
+  g.lineWidth = d.r * 2;
+  g.lineCap = g.lineJoin = 'round';
+  g.beginPath();
+  g.moveTo(d.pts[0] - box.x, d.pts[1] - box.y);
+  for (let i = 2; i < d.pts.length; i += 2) g.lineTo(d.pts[i] - box.x, d.pts[i + 1] - box.y);
+  if (d.pts.length === 2) { g.arc(d.pts[0] - box.x, d.pts[1] - box.y, d.r, 0, Math.PI * 2); g.fill(); } else g.stroke();
+  const a = g.getImageData(0, 0, box.w, box.h).data, hole = new Uint8Array(box.w * box.h);
+  for (let i = 0; i < hole.length; i++) hole[i] = a[i * 4 + 3] > 64 ? 1 : 0;
+  return { box, hole };
+}
+
+// Fill a hole (doc-space box + mask) in the active layer with the AI inpainter.
+async function aiFillHole(label, box, hole, sampleAll) {
+  const e = engine, W = e.width, H = e.height, l = activeLayer();
+  const win = inpaintWindow(box, W, H);
+  const holeWin = new Uint8Array(win.w * win.h);
+  for (let y = 0; y < box.h; y++) for (let x = 0; x < box.w; x++) {
+    if (!hole[y * box.w + x]) continue;
+    const X = box.x + x - win.x, Y = box.y + y - win.y;
+    if (X >= 0 && Y >= 0 && X < win.w && Y < win.h) holeWin[Y * win.w + X] = 1;
+  }
+  let src;
+  if (sampleAll) {
+    viewport.flush();
+    const out = e.outputPixels();
+    src = new Uint8ClampedArray(win.w * win.h * 4);
+    for (let y = 0; y < win.h; y++) src.set(out.subarray(((win.y + y) * W + win.x) * 4, ((win.y + y) * W + win.x + win.w) * 4), y * win.w * 4);
+  } else src = e.readRect(l.id, win.x, win.y, win.w, win.h);
+  const filled = await inpaint(src, win.w, win.h, holeWin);
+  if (engine !== e || !allLayers().includes(l)) return false;
+  // only the pixels the fill touched change; everything else keeps the layer's own pixels
+  const layerPx = sampleAll ? e.readRect(l.id, win.x, win.y, win.w, win.h) : src;
+  const out = new Uint8ClampedArray(layerPx);
+  for (let i = 0; i < out.length; i += 4) {
+    if (filled[i] === src[i] && filled[i + 1] === src[i + 1] && filled[i + 2] === src[i + 2] && filled[i + 3] === src[i + 3]) continue;
+    out[i] = filled[i]; out[i + 1] = filled[i + 1]; out[i + 2] = filled[i + 2]; out[i + 3] = filled[i + 3];
+  }
+  pixelEdit(label, () => e.writePixels(l.id, win.x, win.y, win.w, win.h, out));
+  viewport.requestDraw();
+  return true;
+}
+
+// The current selection as a hole mask (anything over ~25% selected counts).
+function selectionHole() {
+  const box = engine.selectionBounds();
+  if (!box || box.w <= 0 || box.h <= 0) return null;
+  const tmp = engine.scratchLayer();
+  let px;
+  try {
+    engine.fill(tmp, [255, 255, 255]);
+    px = engine.readRect(tmp, box.x, box.y, box.w, box.h);
+  } finally {
+    engine.destroyLayer(tmp);
+  }
+  const hole = new Uint8Array(box.w * box.h);
+  for (let i = 0; i < hole.length; i++) hole[i] = px[i * 4 + 3] > 64 ? 1 : 0;
+  return { box, hole };
+}
+
+async function finishRemove() {
+  const d = drag;
+  drag = null;
+  const W = engine.width, H = engine.height;
+  const h = removeHole(d, W, H);
+  if (!h) return viewport.requestDraw();
+  removeBusy = d;
+  document.body.classList.add('busy');
+  try {
+    await aiFillHole('Remove', h.box, h.hole, state.tools.remove.allLayers);
+  } catch (err) {
+    flash(`Couldn't remove that: ${err.message}`);
+  } finally {
+    removeBusy = null;
+    document.body.classList.remove('busy');
+    viewport.requestDraw();
+  }
+}
+
+// ---- Display: one channel, CMYK proof, gamut warning (screen only) ----
+
+
+function setDisplay(patch) {
+  Object.assign(display, patch);
+  if ((display.proof || display.gamut) && !buildProofLut.ready) { flash('Building the CMYK proof…'); buildProofLut(); buildProofLut.ready = true; flash(''); }
+  const on = display.channel != null || display.proof || display.gamut;
+  viewport.displayFilter = on ? (data) => {
+    if (display.proof || display.gamut) proofPixels(data, display.gamut, display.proof);
+    if (display.channel != null) channelView(data, display.channel);
+  } : null;
+  viewport.refreshDisplay();
+  viewport.requestDraw();
+  api.setMenuChecks?.({ 'proof-colors': display.proof, 'gamut-warning': display.gamut, 'channel-rgb': display.channel == null,
+    'channel-r': display.channel === 0, 'channel-g': display.channel === 1, 'channel-b': display.channel === 2 });
+  renderChannels();
+  updateTitle();
+}
+
+const displayLabel = () => [display.channel != null ? CHANNELS[display.channel + 1].name : null, display.proof ? 'CMYK proof' : null, display.gamut ? 'Gamut warning' : null].filter(Boolean).join(', ');
+
+let channelTimer = 0;
+function renderChannels() {
+  const list = $('#channel-list');
+  if (!list || list.closest('.tab-pane')?.hidden) return;
+  clearTimeout(channelTimer);
+  channelTimer = setTimeout(() => {
+    const W = engine.width, H = engine.height;
+    if (!W) return;
+    const k = Math.min(88 / W, 60 / H), tw = Math.max(1, Math.round(W * k)), th = Math.max(1, Math.round(H * k));
+    const small = new OffscreenCanvas(tw, th), sg = small.getContext('2d');
+    sg.drawImage(viewport.docCanvas, 0, 0, tw, th);
+    const base = sg.getImageData(0, 0, tw, th);
+    list.innerHTML = '';
+    CHANNELS.forEach((c, i) => {
+      const li = document.createElement('li');
+      const on = c.k === undefined ? display.channel == null : display.channel === c.k;
+      li.className = on ? 'on' : '';
+      li.innerHTML = `<canvas width="${tw}" height="${th}"></canvas><span>${c.name}</span><span class="ckey">Ctrl+${c.key}</span>`;
+      const img = new ImageData(new Uint8ClampedArray(base.data), tw, th);
+      if (c.k !== undefined) channelView(img.data, c.k);
+      li.querySelector('canvas').getContext('2d').putImageData(img, 0, 0);
+      li.addEventListener('click', (e) => {
+        if (e.ctrlKey || e.metaKey) return loadChannelSelection(c.k);
+        setDisplay({ channel: c.k ?? null });
+      });
+      list.append(li);
+    });
+  }, 120);
+}
+
+// Ctrl-click a channel: its brightness becomes the selection (RGB: overall brightness).
+function loadChannelSelection(k) {
+  cancelInteractions();
+  viewport.flush();
+  const W = engine.width, H = engine.height, px = engine.outputPixels();
+  let mask;
+  if (k === undefined) {
+    mask = new Uint8Array(W * H);
+    for (let i = 0; i < mask.length; i++) mask[i] = Math.round((0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]) * px[i * 4 + 3] / 255);
+  } else mask = channelMask(px, k);
+  const tmp = maskLayer(mask, W, H);
+  try {
+    pixelEdit(`Load ${k === undefined ? 'RGB' : CHANNELS[k + 1].name} Channel`, () => engine.selectionFromAlpha(tmp, 0));
+  } finally {
+    engine.destroyLayer(tmp);
+  }
+  flash('Channel loaded as a selection — bright areas are selected, mid-tones partly');
+}
+
+// ---- Select › Color Range ----
+
+let lastRange = { mode: 'sampled', fuzziness: 40, invert: 0, samples: [] };
+
+async function colorRangeDialog() {
+  cancelInteractions();
+  viewport.flush();
+  const W = engine.width, H = engine.height;
+  if (!W) return;
+  const k = Math.min(1, 260 / W, 200 / H), tw = Math.max(1, Math.round(W * k)), th = Math.max(1, Math.round(H * k));
+  const small = new OffscreenCanvas(tw, th), sg = small.getContext('2d', { willReadFrequently: true });
+  sg.imageSmoothingQuality = 'high';
+  sg.drawImage(viewport.docCanvas, 0, 0, tw, th);
+  const thumb = sg.getImageData(0, 0, tw, th).data;
+  const v = await askForm({
+    title: 'Color Range',
+    values: { ...lastRange, samples: [...lastRange.samples], view: 'mask' },
+    build: (box, values) => {
+      box.innerHTML = `<div class="cr-dlg"><div><canvas width="${tw}" height="${th}" title="Click to pick a color · Shift-click adds one · Alt-click removes the nearest"></canvas>
+          <div class="cr-row"><span>Preview</span><select data-k="view"><option value="mask">Selection</option><option value="image">Image</option></select></div></div>
+        <div class="cr-side"><div class="cr-row"><span>Select</span><select data-k="mode">${RANGE_PRESETS.map(([id, n]) => `<option value="${id}">${n}</option>`).join('')}</select></div>
+          <div class="cr-row" data-fz><span>Fuzziness</span><input type="range" min="0" max="200" data-k="fuzziness"><b data-fzv></b></div>
+          <div class="cr-swatches"></div>
+          <label class="check"><input type="checkbox" data-k="invert"> <span>Invert</span></label>
+          <div class="form-note">Click colors in the picture to select everything like them. Shift-click adds a color, Alt-click removes one.</div></div></div>`;
+      const cv = box.querySelector('canvas'), g = cv.getContext('2d');
+      const draw = () => {
+        box.querySelector('[data-fzv]').textContent = values.fuzziness;
+        box.querySelector('[data-fz]').hidden = values.mode !== 'sampled';
+        box.querySelector('.cr-swatches').innerHTML = values.mode === 'sampled' ? values.samples.map((c) => `<i style="background:rgb(${c.join(',')})"></i>`).join('') : '';
+        const img = new ImageData(new Uint8ClampedArray(thumb), tw, th);
+        if (values.view === 'mask') {
+          const m = colorRange(thumb, { ...values, invert: !!values.invert });
+          for (let i = 0; i < m.length; i++) { img.data[i * 4] = img.data[i * 4 + 1] = img.data[i * 4 + 2] = m[i]; img.data[i * 4 + 3] = 255; }
+        }
+        g.putImageData(img, 0, 0);
+      };
+      bindValues(box, values, draw);
+      cv.addEventListener('pointerdown', (e) => {
+        const rc = cv.getBoundingClientRect();
+        const x = Math.min(tw - 1, Math.max(0, Math.floor(((e.clientX - rc.left) / rc.width) * tw))), y = Math.min(th - 1, Math.max(0, Math.floor(((e.clientY - rc.top) / rc.height) * th)));
+        const i = (y * tw + x) * 4, c = [thumb[i], thumb[i + 1], thumb[i + 2]];
+        if (values.mode !== 'sampled') { values.mode = 'sampled'; box.querySelector('[data-k="mode"]').value = 'sampled'; }
+        if (e.altKey && values.samples.length) {
+          let best = 0, bd = Infinity;
+          values.samples.forEach((s, j) => { const d = Math.hypot(s[0] - c[0], s[1] - c[1], s[2] - c[2]); if (d < bd) { bd = d; best = j; } });
+          values.samples.splice(best, 1);
+        } else if (e.shiftKey) values.samples.push(c);
+        else values.samples = [c];
+        draw();
+      });
+      draw();
+    },
+  });
+  if (!v) return;
+  lastRange = { mode: v.mode, fuzziness: v.fuzziness, invert: v.invert, samples: v.samples };
+  if (v.mode === 'sampled' && !v.samples.length) return flash('Click a color in the Color Range preview to pick what to select');
+  const mask = colorRange(engine.outputPixels(), { ...v, invert: !!v.invert });
+  const tmp = maskLayer(mask, W, H);
+  try {
+    pixelEdit('Color Range', () => engine.selectionFromAlpha(tmp, 0));
+  } finally {
+    engine.destroyLayer(tmp);
+  }
+  if (!engine.hasSelection) flash('Nothing matched — pick another color or raise Fuzziness');
+}
+
+// ---- TIFF and 16-bit PNG export ----
+
+let lastTiff = { depth: '8', compress: 1 };
+
+async function exportTiff() {
+  cancelInteractions();
+  const v = await askForm({
+    title: 'Export as TIFF',
+    values: { ...lastTiff },
+    build: (box, values) => {
+      box.innerHTML = `<label class="field choice"><span class="lbl">Bit depth</span><select data-k="depth"><option value="8">8 bits/channel</option><option value="16">16 bits/channel</option></select></label>
+        <label class="field choice"><input type="checkbox" data-k="compress"> <span>ZIP compression (smaller, lossless)</span></label>
+        <div class="form-note">Flattened, with transparency. 16-bit files are for print shops and editors that expect them — Strata edits in 8 bits, so they hold the same colors.</div>`;
+      bindValues(box, values);
+    },
+  });
+  if (!v) return;
+  lastTiff = v;
+  viewport.upload(engine.compositeAll());
+  try {
+    const bytes = await encodeTiff(engine.outputPixels().slice(), engine.width, engine.height, { depth: Number(v.depth), compress: !!v.compress, ppi: state.ppi ?? 72 });
+    const saved = await api.saveAs(bytes, `${state.docName}.tif`, 'tiff');
+    if (saved) flash(`Exported ${saved.name}`);
+  } catch (err) {
+    flash(`Couldn't export the TIFF: ${err.message}`);
+  }
+}
+
+async function exportPng16() {
+  cancelInteractions();
+  viewport.upload(engine.compositeAll());
+  try {
+    const bytes = await encodePng16(engine.outputPixels().slice(), engine.width, engine.height);
+    const saved = await api.saveAs(bytes, `${state.docName}.png`, 'png');
+    if (saved) flash(`Exported ${saved.name} (16 bits/channel)`);
+  } catch (err) {
+    flash(`Couldn't export the PNG: ${err.message}`);
+  }
+}
+
+// ---- First-use tool tips ----
+
+let tipEl = null;
+function maybeTip(tool) {
+  if (!prefs.tips || !TIPS[tool] || tourEl || !$('#home')?.hidden) return;
+  const seen = new Set(prefs.tipsSeen ?? []);
+  if (seen.has(tool)) return;
+  seen.add(tool);
+  prefs.tipsSeen = [...seen];
+  savePrefs();
+  tipEl?.remove();
+  const btn = [...document.querySelectorAll('#toolbar [data-tool]')].find((b) => (groupOf(tool) ?? [tool]).includes(b.dataset.tool)) ?? $('#toolbar');
+  const r = btn.getBoundingClientRect();
+  const [title, text] = TIPS[tool];
+  tipEl = document.createElement('div');
+  tipEl.className = 'tool-tip-pop';
+  tipEl.innerHTML = `<b>${escapeHtml(title)}</b><p>${escapeHtml(text)}</p><div><button class="btn" data-t="ok">Got it</button><button class="btn link" data-t="off">Don't show tips</button></div>`;
+  tipEl.style.left = `${r.right + 10}px`;
+  tipEl.style.top = `${Math.max(48, r.top - 6)}px`;
+  tipEl.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-t]');
+    if (!b) return;
+    if (b.dataset.t === 'off') { prefs.tips = false; savePrefs(); api.setMenuChecks?.({ 'tips-toggle': false }); flash('Tips off — turn them back on in Help › Show Tool Tips'); }
+    tipEl.remove(); tipEl = null;
+  });
+  document.body.append(tipEl);
+  const el = tipEl;
+  setTimeout(() => { if (tipEl === el) { el.classList.add('fade'); setTimeout(() => el.remove(), 400); tipEl = null; } }, 12000);
+}
+
+// ---- The tour (first run, or Help › Take the Tour) ----
+
+let tourEl = null;
+function startTour(step = 0) {
+  tipEl?.remove(); tipEl = null;
+  hideHome();
+  tourEl?.remove();
+  const s = TOUR[step];
+  if (!s) { prefs.tourDone = true; savePrefs(); tourEl = null; return; }
+  const target = document.querySelector(s.target);
+  const r = target?.getBoundingClientRect() ?? { left: innerWidth / 2 - 100, top: innerHeight / 2 - 50, width: 200, height: 100, right: innerWidth / 2 + 100, bottom: innerHeight / 2 + 50 };
+  tourEl = document.createElement('div');
+  tourEl.className = 'tour';
+  tourEl.innerHTML = `<div class="tour-hole"></div><div class="tour-card" role="dialog" aria-label="${escapeHtml(s.title)}">
+      <div class="tour-step">${step + 1} of ${TOUR.length}</div><b>${escapeHtml(s.title)}</b><p>${escapeHtml(s.text)}</p>
+      <div class="tour-btns"><button class="btn link" data-tour="skip">Skip tour</button><span class="spacer"></span>
+      ${step ? '<button class="btn" data-tour="back">Back</button>' : ''}<button class="btn primary" data-tour="next">${step === TOUR.length - 1 ? 'Done' : 'Next'}</button></div></div>`;
+  const hole = tourEl.querySelector('.tour-hole'), pad = 6;
+  Object.assign(hole.style, { left: `${r.left - pad}px`, top: `${r.top - pad}px`, width: `${r.width + pad * 2}px`, height: `${r.height + pad * 2}px` });
+  const card = tourEl.querySelector('.tour-card');
+  const cw = 300, right = r.right + 16 + cw < innerWidth, below = r.bottom + 180 < innerHeight;
+  card.style.left = `${Math.max(12, Math.min(innerWidth - cw - 12, right && r.width < innerWidth / 3 ? r.right + 16 : r.left))}px`;
+  card.style.top = `${Math.max(12, Math.min(innerHeight - 200, right && r.width < innerWidth / 3 ? r.top : below ? r.bottom + 16 : r.top - 196))}px`;
+  tourEl.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-tour]');
+    if (!b) return;
+    if (b.dataset.tour === 'skip') { prefs.tourDone = true; savePrefs(); tourEl.remove(); tourEl = null; return; }
+    startTour(step + (b.dataset.tour === 'back' ? -1 : 1));
+  });
+  tourEl.addEventListener('keydown', (e) => { if (e.key === 'Escape') { prefs.tourDone = true; savePrefs(); tourEl?.remove(); tourEl = null; } });
+  document.body.append(tourEl);
+  tourEl.querySelector('[data-tour="next"]').focus();
+}
+
+// ---- Workspaces ----
+
+const userWorkspaces = (() => { try { return (JSON.parse(localStorage.getItem('strata.workspaces.v1') ?? '[]') ?? []).map(cleanWorkspace); } catch { return []; } })();
+const saveUserWorkspaces = () => { try { localStorage.setItem('strata.workspaces.v1', JSON.stringify(userWorkspaces)); } catch { /* storage off */ } };
+const allWorkspaces = () => [...WORKSPACES, ...userWorkspaces];
+
+function currentLayout() {
+  const panel = Math.round($('#panels')?.getBoundingClientRect().width || 290);
+  const lp = $('#layers-panel')?.getBoundingClientRect().height ?? 1, dk = $('#dock')?.getBoundingClientRect().height ?? 1;
+  const tab = document.querySelector('#dock .tabs button.on')?.dataset.tab ?? 'history';
+  return { panel, split: lp / (lp + dk || 1), dockTab: tab, rulers: !!viewPrefs.rulers, grid: !!viewPrefs.showGrid, timeline: !!timelineOpen };
+}
+
+function applyLayout(w) {
+  document.documentElement.style.setProperty('--panel-w', `${w.panel}px`);
+  document.documentElement.style.setProperty('--layers-share', String(w.split));
+  showTab(w.dockTab);
+  if (!!viewPrefs.rulers !== w.rulers) viewCommand('view-rulers');
+  if (!!viewPrefs.showGrid !== w.grid) viewCommand('view-grid');
+  if (w.timeline !== !!timelineOpen) showTimeline(w.timeline);
+  viewport?.resize?.();
+  viewport?.requestDraw();
+}
+
+function applyWorkspace(w, { quiet = false } = {}) {
+  if (!w) return;
+  applyLayout(w);
+  if (w.tool && TOOLS[w.tool] && !quiet) selectTool(w.tool);
+  prefs.workspace = w.id;
+  savePrefs();
+  const pick = $('#workspace-pick');
+  if (pick) pick.value = w.id;
+  if (!quiet) flash(`${w.name} workspace`);
+}
+
+function renderWorkspacePick() {
+  const pick = $('#workspace-pick');
+  if (!pick) return;
+  pick.innerHTML = allWorkspaces().map((w) => `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)}</option>`).join('') +
+    '<option disabled>──────────</option><option value="__save">New Workspace…</option><option value="__manage">Manage…</option>';
+  pick.value = prefs.workspace;
+}
+
+async function saveWorkspace() {
+  const name = await askName('New Workspace', 'My Workspace');
+  if (!name) return renderWorkspacePick();
+  const w = cleanWorkspace({ ...currentLayout(), id: `user:${crypto.randomUUID()}`, name, tool: state.tool });
+  userWorkspaces.push(w);
+  saveUserWorkspaces();
+  prefs.workspace = w.id;
+  savePrefs();
+  renderWorkspacePick();
+  flash(`Saved the “${w.name}” workspace — panel sizes, the open tab, rulers, grid, timeline and tool`);
+}
+
+async function manageWorkspaces() {
+  if (!userWorkspaces.length) { renderWorkspacePick(); return flash('No saved workspaces yet — set things up how you like, then Window › Workspace › New Workspace'); }
+  const v = await askForm({
+    title: 'Manage Workspaces',
+    values: { del: {} },
+    build: (box, values) => {
+      box.innerHTML = `<div class="form-note">Tick the ones to delete. The built-in workspaces can't be deleted.</div>${userWorkspaces.map((w, i) =>
+        `<label class="check"><input type="checkbox" data-i="${i}"> <span>${escapeHtml(w.name)}</span></label>`).join('')}`;
+      box.querySelectorAll('[data-i]').forEach((c) => c.addEventListener('change', () => { values.del[c.dataset.i] = c.checked; }));
+    },
+  });
+  if (v) {
+    for (let i = userWorkspaces.length - 1; i >= 0; i--) if (v.del[i]) userWorkspaces.splice(i, 1);
+    saveUserWorkspaces();
+    if (!allWorkspaces().some((w) => w.id === prefs.workspace)) applyWorkspace(WORKSPACES[0], { quiet: true });
+  }
+  renderWorkspacePick();
+}
+
+function bindWorkspaces() {
+  const pick = $('#workspace-pick');
+  pick?.addEventListener('change', () => {
+    if (pick.value === '__save') return saveWorkspace();
+    if (pick.value === '__manage') return manageWorkspaces();
+    applyWorkspace(allWorkspaces().find((w) => w.id === pick.value));
+    pick.blur();
+  });
+  renderWorkspacePick();
+  const w = allWorkspaces().find((x) => x.id === prefs.workspace);
+  if (w && w.id !== 'essentials') applyWorkspace(w, { quiet: true });
+}
+
+// ---- Edit › Preferences ----
+
+function applyPrefs() {
+  History.limit = Math.max(10, Math.min(300, prefs.historySteps | 0 || 60));
+  const size = { small: 5, medium: 8, large: 14 }[prefs.checker] ?? 8;
+  viewport?.setChecker(size, !!prefs.checkerDark);
+  Object.assign(TOOL_KEYS, TOOL_KEYS_DEFAULT);
+  for (const [tool, key] of Object.entries(prefs.toolKeys ?? {})) {
+    const g = groupOf(tool);
+    for (const t of g ?? [tool]) if (TOOLS[t] && /^[A-Z]$/.test(key)) TOOL_KEYS[t] = key;
+  }
+  api.setMenuChecks?.({ 'tips-toggle': !!prefs.tips });
+}
+
+let prefsDlg = null;
+async function openPreferences(tab = 'general') {
+  cancelInteractions();
+  prefsDlg?.remove();
+  const dlg = document.createElement('dialog');
+  dlg.id = 'prefs-dialog';
+  prefsDlg = dlg;
+  const TABS = [['general', 'General'], ['interface', 'Interface'], ['performance', 'Performance'], ['color', 'Color'], ['shortcuts', 'Shortcuts']];
+  dlg.innerHTML = `<div class="prefs"><nav>${TABS.map(([id, n]) => `<button data-ptab="${id}">${n}</button>`).join('')}</nav><section></section></div>
+    <menu><span class="spacer"></span><button class="btn primary" data-pclose>Done</button></menu>`;
+  const body = dlg.querySelector('section');
+  const row = (label, control, note = '') => `<div class="prow"><span>${label}</span><div>${control}${note ? `<div class="form-note">${note}</div>` : ''}</div></div>`;
+  const sel = (k, opts) => `<select data-p="${k}">${opts.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}</select>`;
+  const chk = (k, label) => `<label class="check"><input type="checkbox" data-p="${k}"> <span>${label}</span></label>`;
+  const show = async (t) => {
+    dlg.querySelectorAll('[data-ptab]').forEach((b) => b.classList.toggle('on', b.dataset.ptab === t));
+    if (t === 'general') body.innerHTML =
+      row('Start-up', `<label class="check"><input type="checkbox" data-home-start> <span>Show Home when Strata starts</span></label>`) +
+      row('Autosave', sel('autosaveMinutes', [[0.5, 'Every 30 seconds'], [2, 'Every 2 minutes'], [5, 'Every 5 minutes'], [10, 'Every 10 minutes'], [0, 'Off']]), 'Unsaved work is kept safe in case Strata or your computer crashes.') +
+      row('Help', chk('tips', 'Show a tip the first time I use a tool') + '<div class="pbtns"><button class="btn" data-act="tips-reset">Show all tips again</button><button class="btn" data-act="tour">Take the tour</button></div>');
+    else if (t === 'interface') body.innerHTML =
+      row('Workspace', `<select data-ws>${allWorkspaces().map((w) => `<option value="${escapeHtml(w.id)}">${escapeHtml(w.name)}</option>`).join('')}</select>`, 'Also in the top-right corner and Window › Workspace.') +
+      row('Panel width', `<input type="range" min="220" max="520" step="10" data-panel> <b data-panel-v></b>`) +
+      row('Transparency', sel('checker', [['small', 'Small squares'], ['medium', 'Medium squares'], ['large', 'Large squares']]) + chk('checkerDark', 'Dark checkerboard'));
+    else if (t === 'performance') body.innerHTML =
+      row('History states', `<input type="number" min="10" max="300" data-p="historySteps" style="width:70px">`, 'How many steps you can undo. More uses more memory.') +
+      row('AI tools', chk('aiPreload', 'Load the AI models in the background after start-up'), 'Makes the first Remove Background, Remove tool or Select Subject faster. Off saves memory if you don\'t use them.');
+    else if (t === 'color') body.innerHTML =
+      row('Embedded profiles', sel('colorProfiles', [['convert', 'Convert to sRGB (recommended)'], ['ignore', 'Ignore them']]), 'Photos from cameras and phones often use Display P3 or Adobe RGB. Strata works in sRGB, the color space of the web and streaming.') +
+      row('CMYK proof', '<span>U.S. Web Coated (SWOP), approximate</span>', 'View › Proof Colors shows roughly how the picture prints; Gamut Warning greys out colors ink can\'t reach. For final print files, check with your printer.') +
+      row('Bit depth', '<span>8 bits per channel</span>', '16-bit PNG and TIFF files open (dithered to 8 bits so gradients stay smooth) and can be exported as 16-bit for print shops.');
+    else if (t === 'shortcuts') await renderShortcutPrefs(body);
+    // bind simple prefs
+    body.querySelectorAll('[data-p]').forEach((i) => {
+      const k = i.dataset.p;
+      if (i.type === 'checkbox') i.checked = !!prefs[k]; else i.value = String(prefs[k]);
+      i.addEventListener('change', () => {
+        prefs[k] = i.type === 'checkbox' ? i.checked : i.type === 'number' || k === 'autosaveMinutes' ? Number(i.value) : i.value;
+        savePrefs();
+        applyPrefs();
+        if (k === 'tips') api.setMenuChecks?.({ 'tips-toggle': prefs.tips });
+      });
+    });
+    const hs = body.querySelector('[data-home-start]');
+    if (hs) { hs.checked = homePrefs.onStart; hs.addEventListener('change', () => { homePrefs.onStart = hs.checked; saveHomePrefs(); }); }
+    const ws = body.querySelector('[data-ws]');
+    if (ws) { ws.value = prefs.workspace; ws.addEventListener('change', () => applyWorkspace(allWorkspaces().find((w) => w.id === ws.value))); }
+    const pw = body.querySelector('[data-panel]');
+    if (pw) {
+      const cur = currentLayout().panel;
+      pw.value = cur; body.querySelector('[data-panel-v]').textContent = `${cur} px`;
+      pw.addEventListener('input', () => { applyLayout({ ...currentLayout(), panel: Number(pw.value) }); body.querySelector('[data-panel-v]').textContent = `${pw.value} px`; });
+    }
+    body.querySelector('[data-act="tips-reset"]')?.addEventListener('click', () => { prefs.tipsSeen = []; prefs.tips = true; savePrefs(); applyPrefs(); flash('Tips will show again the first time you use each tool'); show('general'); });
+    body.querySelector('[data-act="tour"]')?.addEventListener('click', () => { dlg.close(); startTour(); });
+  };
+  dlg.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-ptab]');
+    if (t) show(t.dataset.ptab);
+    if (e.target.closest("[data-pclose]")) dlg.close();
+  });
+  dlg.addEventListener('close', () => { dlg.remove(); if (prefsDlg === dlg) prefsDlg = null; });
+  document.body.append(dlg);
+  dlg.showModal();
+  await show(tab);
+}
+
+// Preferences › Shortcuts: every menu command and the tool keys.
+async function renderShortcutPrefs(body) {
+  const cmds = (await api.menuCommands?.()) ?? [];
+  if (!api.setShortcuts) { body.innerHTML = '<div class="form-note">Custom shortcuts need the desktop app.</div>'; return; }
+  const overrides = Object.fromEntries(cmds.filter((c) => normalizeAccel(c.accel ?? '') !== normalizeAccel(c.def ?? '')).map((c) => [c.id, c.accel ?? '']));
+  body.innerHTML = `<div class="sc-head"><input type="search" placeholder="Search commands" data-sc-q><button class="btn" data-sc-reset-all>Reset all</button></div>
+    <div class="sc-list"></div><div class="form-note">Click a shortcut, then press the new keys. Backspace clears it, Esc cancels. Items marked 🔒 work inside text boxes too, so they can't be changed.</div>`;
+  const list = body.querySelector('.sc-list');
+  const toolGroups = TOOLBAR.filter(Array.isArray);
+  const draw = () => {
+    const q = body.querySelector('[data-sc-q]').value.trim().toLowerCase();
+    const match = (t) => !q || t.toLowerCase().includes(q);
+    let html = '';
+    let lastPath = '';
+    for (const c of cmds) {
+      const where = c.path.join(' › ');
+      if (!match(`${where} ${c.label} ${accelLabel(c.accel)}`)) continue;
+      if (where !== lastPath) { html += `<div class="sc-sec">${escapeHtml(where)}</div>`; lastPath = where; }
+      const changed = normalizeAccel(c.accel ?? '') !== normalizeAccel(c.def ?? '');
+      html += `<div class="sc-row${changed ? ' changed' : ''}"><span>${escapeHtml(c.label)}</span>${c.fixed ? `<kbd class="fixed">${escapeHtml(accelLabel(c.accel))} 🔒</kbd>`
+        : `<button class="sc-key" data-sc="${escapeHtml(c.id)}">${escapeHtml(accelLabel(c.accel)) || '<i>none</i>'}</button>${changed ? `<button class="btn link" data-sc-reset="${escapeHtml(c.id)}">Reset</button>` : ''}`}</div>`;
+    }
+    const tools = toolGroups.filter((g) => match(`tools ${g.map((t) => TOOLS[t].name).join(' ')}`));
+    if (tools.length) {
+      html += '<div class="sc-sec">Tools</div>';
+      for (const g of tools) html += `<div class="sc-row"><span>${escapeHtml(g.map((t) => TOOLS[t].name).join(', '))}</span><button class="sc-key" data-tk="${g[0]}">${TOOL_KEYS[g[0]] ?? '<i>none</i>'}</button></div>`;
+    }
+    list.innerHTML = html;
+  };
+  const save = async () => {
+    await api.setShortcuts(overrides);
+    const fresh = (await api.menuCommands()) ?? [];
+    cmds.splice(0, cmds.length, ...fresh);
+    draw();
+  };
+  const capture = (btn, onKey) => {
+    btn.textContent = 'Press keys…';
+    btn.classList.add('listening');
+    const handler = (e) => {
+      e.preventDefault(); e.stopPropagation();
+      if (e.key === 'Escape') return done(), draw();
+      if (e.key === 'Backspace' && !e.ctrlKey && !e.altKey && !e.shiftKey) return done(), onKey('');
+      const a = accelFromEvent(e);
+      if (!a) return;
+      done(); onKey(a);
+    };
+    const done = () => { removeEventListener('keydown', handler, true); btn.classList.remove('listening'); };
+    addEventListener('keydown', handler, true);
+  };
+  list.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-sc]');
+    if (b) {
+      const id = b.dataset.sc;
+      return capture(b, async (a) => {
+        if (a && (!validAccel(a) || (RESERVED.has(a) && !a.includes('+')))) { flash(`${accelLabel(a)} can't be used as a shortcut`); return draw(); }
+        const owner = a && shortcutOwner(cmds, a, id);
+        if (owner) {
+          const ok = await askForm({ title: 'Shortcut in use', values: {}, build: (box) => { box.innerHTML = `<div class="form-note">${escapeHtml(accelLabel(a))} is used by <b>${escapeHtml(owner.path.join(' › '))} › ${escapeHtml(owner.label)}</b>. Move it here? That command will have no shortcut.</div>`; } });
+          if (!ok) return draw();
+          overrides[owner.id] = '';
+        }
+        const def = cmds.find((c) => c.id === id)?.def ?? '';
+        if (normalizeAccel(a) === normalizeAccel(def)) delete overrides[id]; else overrides[id] = a;
+        await save();
+      });
+    }
+    const r = e.target.closest('[data-sc-reset]');
+    if (r) { delete overrides[r.dataset.scReset]; return save(); }
+    const tk = e.target.closest('[data-tk]');
+    if (tk) {
+      return capture(tk, (a) => {
+        if (!/^[A-Z]$/.test(a)) { flash('Tool keys are single letters'); return draw(); }
+        const other = toolGroups.find((g) => g[0] !== tk.dataset.tk && TOOL_KEYS[g[0]] === a);
+        if (other) flash(`${a} also picks ${TOOLS[other[0]].name} — pressing it again switches between them`);
+        prefs.toolKeys = { ...(prefs.toolKeys ?? {}), [tk.dataset.tk]: a };
+        savePrefs(); applyPrefs(); draw();
+      });
+    }
+  });
+  body.querySelector('[data-sc-q]').addEventListener('input', draw);
+  body.querySelector('[data-sc-reset-all]').addEventListener('click', async () => {
+    for (const k of Object.keys(overrides)) delete overrides[k];
+    prefs.toolKeys = {};
+    savePrefs();
+    applyPrefs();
+    await save();
+    flash('All shortcuts are back to normal');
+  });
+  draw();
+}
+
+// ---- Help › Report a Problem ----
+
+async function reportProblem() {
+  cancelInteractions();
+  const info = { Strata: 'browser', ...(await api.appInfo?.().catch(() => null) ?? {}) };
+  const sys = {
+    Version: `${info.version ?? '?'}${info.build ? ` (build ${info.build})` : ''}`, OS: info.os ?? navigator.userAgent, CPU: info.cpu ?? `${navigator.hardwareConcurrency} threads`,
+    Memory: info.memory ?? '?', Electron: info.electron ?? '-', GPU: info.gpu || '?', Engine: `${engine?.threads ?? 1} thread(s), ${Math.round((engine?.stats?.().memoryBytes ?? 0) / 1048576)} MB`,
+    Workspace: prefs.workspace, Screen: `${screen.width}×${screen.height} @${devicePixelRatio}x`,
+  };
+  const docList = docs.map((d) => { const e = d === activeDoc ? engine : d.engine; return `${e?.width ?? '?'}×${e?.height ?? '?'}, ${(d === activeDoc ? state.layers : d.state?.layers)?.length ?? 0} layer(s)${(d === activeDoc ? state.anim : d.state?.anim) ? ', animated' : ''}`; });
+  const v = await askForm({
+    title: 'Report a Problem',
+    values: { what: '', steps: '' },
+    build: (box, values) => {
+      box.innerHTML = `<label>What went wrong?<textarea data-k="what" rows="3" placeholder="e.g. The canvas went blank after I opened a GIF in a new tab"></textarea></label>
+        <label>How can we make it happen? (optional)<textarea data-k="steps" rows="3" placeholder="1. Open a GIF  2. …"></textarea></label>
+        <details><summary>What else gets included</summary><pre class="report-pre"></pre></details>
+        <div class="form-note">No pictures or file names are included, and user names are taken out of paths. You'll see everything before it's sent.</div>
+        <div class="pbtns"><button type="button" class="btn" data-r="copy">Copy report</button><button type="button" class="btn" data-r="save">Save as file…</button></div>`;
+      const pre = box.querySelector('.report-pre');
+      const render = () => { pre.textContent = buildReport({ ...values, info: sys, docs: docList, log: appLog }); };
+      bindValues(box, values, render);
+      render();
+      box.querySelector('[data-r="copy"]').addEventListener('click', async () => { await navigator.clipboard.writeText(buildReport({ ...values, info: sys, docs: docList, log: appLog })); flash('Report copied'); });
+      box.querySelector('[data-r="save"]').addEventListener('click', async () => {
+        const n = await api.reportSave?.(buildReport({ ...values, info: sys, docs: docList, log: appLog }));
+        if (n) flash(`Saved ${n}`);
+      });
+    },
+    okLabel: 'Open on GitHub…',
+  });
+  if (!v) return;
+  const body = buildReport({ ...v, info: sys, docs: docList, log: appLog });
+  try { await navigator.clipboard.writeText(body); } catch { /* clipboard blocked */ }
+  const title = redact(v.what.trim().split('\n')[0].slice(0, 80) || 'Problem report');
+  const ok = await api.reportOpen?.(issueUrl('resrge', 'strata', title, body));
+  flash(ok ? 'Opening GitHub — the report is filled in (and copied, in case it was too long). You\'ll need a GitHub account to post it.' : 'Report copied — paste it into an email or a GitHub issue');
+}
+
+// ---- Progress box (long AI jobs) ----
+
+function progressBox(title) {
+  const box = document.createElement('div');
+  box.className = 'progress-box';
+  box.innerHTML = `<div class="pb-title">${escapeHtml(title)}</div><div class="pb-bar"><i></i></div><div class="pb-foot"><span class="pb-note"></span><button class="btn">Cancel</button></div>`;
+  document.body.appendChild(box);
+  const ctl = new AbortController(), started = performance.now();
+  box.querySelector('button').addEventListener('click', () => ctl.abort());
+  return {
+    signal: ctl.signal,
+    set(f) {
+      box.querySelector('i').style.width = `${Math.round(f * 100)}%`;
+      const el = (performance.now() - started) / 1000;
+      if (f > 0.04 && el > 2) box.querySelector('.pb-note').textContent = `about ${Math.max(1, Math.round((el / f) * (1 - f)))} s left`;
+    },
+    close: () => box.remove(),
+  };
+}
+
+// ---- Upscale (AI) ----
+
+const UPSCALE_MAX_IN = 2048; // input side limit (4× = 8192 px out)
+
+async function upscaleCommand() {
+  cancelInteractions();
+  const v = await askForm({
+    title: 'Upscale (AI)',
+    values: { scale: '4', source: 'image' },
+    build: (box, values) => {
+      box.innerHTML = `<label class="field choice"><span class="lbl">Scale</span><select data-k="scale"><option value="2">2× (${engine.width * 2} × ${engine.height * 2})</option>
+          <option value="4">4× (${engine.width * 4} × ${engine.height * 4})</option></select></label>
+        <label class="field choice"><span class="lbl">Source</span><select data-k="source"><option value="image">Whole image (as you see it)</option><option value="layer">Current layer only</option></select></label>
+        <div class="form-note">Adds real detail instead of just stretching pixels, using an on-device AI model. The result opens in a new tab — your original stays as it is. Big images take a while.</div>`;
+      bindValues(box, values);
+    },
+  });
+  if (!v) return;
+  const e = engine, W = e.width, H = e.height, scale = Number(v.scale);
+  if (Math.max(W, H) > UPSCALE_MAX_IN) return flash(`Upscale works on images up to ${UPSCALE_MAX_IN} px on the long side — make it smaller first (Image › Image Size)`);
+  const l = activeLayer();
+  if (v.source === 'layer' && (!l || !isPixels(l))) return flash('Pick a pixel layer, or upscale the whole image');
+  viewport.flush();
+  const src = v.source === 'layer' ? e.readRect(l.id, 0, 0, W, H) : e.outputPixels().slice();
+  const name = `${docName(activeDoc)} ${scale}×`;
+  const pb = progressBox(`Upscaling ${scale}× — ${W} × ${H} → ${W * scale} × ${H * scale}`);
+  let out;
+  try {
+    out = await upscale(src, W, H, scale, (f) => pb.set(f), pb.signal);
+  } catch (err) {
+    if (err.name !== 'AbortError') flash(`Couldn't upscale: ${err.message}`);
+    return;
+  } finally {
+    pb.close();
+  }
+  await newTab();
+  newDocument(out.w, out.h, {
+    name,
+    firstLabel: 'Upscale',
+    build: () => {
+      const id = engine.createLayer();
+      engine.writePixels(id, 0, 0, out.w, out.h, out.data);
+      return [{ id, name: 'Background', visible: true, opacity: 1, blend: 0 }];
+    },
+  });
+  flash(`Upscaled to ${out.w} × ${out.h} in a new tab`);
+}
+
+// ---- Sky Replacement ----
+
+let lastSky = { sky: 'golden', shift: 20, lighting: 35 };
+
+async function skyReplacement() {
+  cancelInteractions();
+  if (!requireVisibleLayer()) return;
+  const v = await askForm({
+    title: 'Sky Replacement',
+    values: { ...lastSky },
+    build: (box, values) => {
+      box.innerHTML = `<label class="field choice"><span class="lbl">Sky</span><select data-k="sky">
+          ${SKIES.map((k) => `<option value="${k.id}">${k.name}</option>`).join('')}<option value="image">From an image…</option></select></label>
+        <label class="field choice"><span class="lbl">Shift Edge</span><input type="number" data-k="shift" min="-100" max="100" style="width:70px"> %</label>
+        <label class="field choice"><span class="lbl">Foreground Lighting</span><input type="number" data-k="lighting" min="0" max="100" style="width:70px"> %</label>
+        <div class="form-note">Finds the sky and puts a new one behind your scene, in a group with a mask you can paint on. Foreground Lighting tints the rest of the photo to match. Works best on outdoor photos with a clear horizon.</div>`;
+      bindValues(box, values);
+    },
+  });
+  if (!v) return;
+  lastSky = { ...v };
+  const e = engine, W = e.width, H = e.height;
+  let skyImg = null;
+  if (v.sky === 'image') {
+    const file = await api.openFile('image');
+    if (!file) return;
+    try { skyImg = await decodeImage(file.bytes); } catch (err) { return flash(`Couldn't open ${file.name}: ${err.message}`); }
+  }
+  viewport.flush();
+  // find the sky on a small copy
+  const k = Math.min(1, 384 / Math.max(W, H)), sw = Math.max(1, Math.round(W * k)), sh = Math.max(1, Math.round(H * k));
+  const full = new OffscreenCanvas(W, H);
+  full.getContext('2d').putImageData(new ImageData(e.outputPixels().slice(), W, H), 0, 0);
+  const small = new OffscreenCanvas(sw, sh), sg = small.getContext('2d');
+  sg.imageSmoothingQuality = 'high';
+  sg.drawImage(full, 0, 0, sw, sh);
+  const smallMask = detectSky(sg.getImageData(0, 0, sw, sh).data, sw, sh);
+  const bottom = skyBottom(smallMask, sw, sh);
+  if (bottom < 0) return flash("Couldn't find a sky in this picture — it works on outdoor photos with sky along the top");
+  // mask at full size (smooth scaling gives soft edges for Refine Edge to snap)
+  const mc = new OffscreenCanvas(sw, sh), md = new ImageData(sw, sh);
+  for (let i = 0; i < smallMask.length; i++) md.data[i * 4 + 3] = smallMask[i];
+  mc.getContext('2d').putImageData(md, 0, 0);
+  const big = new OffscreenCanvas(W, H), bg = big.getContext('2d');
+  bg.imageSmoothingQuality = 'high';
+  bg.drawImage(mc, 0, 0, W, H);
+  const a = bg.getImageData(0, 0, W, H).data, mask = new Uint8Array(W * H);
+  for (let i = 0; i < mask.length; i++) mask[i] = a[i * 4 + 3];
+  // the new sky, covering everything down to a little below the horizon
+  const skyH = Math.min(H, Math.round(((bottom + 2) / sh) * H + H * 0.06));
+  const sc = new OffscreenCanvas(W, skyH), sctx = sc.getContext('2d');
+  const preset = SKIES.find((s) => s.id === v.sky);
+  let lightRGB;
+  if (skyImg) {
+    const ic = new OffscreenCanvas(skyImg.w, skyImg.h);
+    ic.getContext('2d').putImageData(new ImageData(skyImg.data, skyImg.w, skyImg.h), 0, 0);
+    const r = coverRect(skyImg.w, skyImg.h, W, skyH);
+    sctx.imageSmoothingQuality = 'high';
+    sctx.drawImage(ic, r.x, r.y, r.w, r.h);
+    const t = new OffscreenCanvas(1, 1), tg = t.getContext('2d');
+    tg.drawImage(sc, 0, Math.round(skyH * 0.6), W, Math.max(1, Math.round(skyH * 0.4)), 0, 0, 1, 1);
+    lightRGB = [...tg.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+  } else {
+    paintSky(sctx, W, skyH, preset, 7);
+    lightRGB = rgbOfHex(preset.light);
+  }
+  const skyPx = sctx.getImageData(0, 0, W, skyH).data;
+  let tmp = -1;
+  try {
+    tmp = maskLayer(mask, W, H);
+    compoundEdit('Sky Replacement', () => {
+      engine.selectionFromAlpha(tmp, 0);
+      engine.refineEdge(-1, refineRadiusFor(W, H), 15, v.shift ?? 0);
+      const skyId = engine.createLayer();
+      engine.writePixels(skyId, 0, 0, W, skyH, skyPx);
+      const skyNode = { id: skyId, name: 'Sky', visible: true, opacity: 1, blend: 0, mask: { has: true, on: true, fill: 0 } };
+      engine.setMaskState(skyId, skyNode.mask);
+      engine.maskReset(skyId);
+      engine.maskFromSelection(skyId, false);
+      const lightId = engine.createLayer();
+      const lightNode = { id: lightId, name: 'Foreground Lighting', visible: true, opacity: Math.max(0, Math.min(1, (v.lighting ?? 35) / 100)),
+        blend: BLEND_MODES.findIndex(([m]) => m === 'soft-light'), mask: { has: true, on: true, fill: 0 } };
+      engine.invertSelection();
+      engine.setMaskState(lightId, lightNode.mask);
+      engine.maskReset(lightId);
+      engine.maskFromSelection(lightId, false);
+      engine.deselect();
+      engine.fill(lightId, lightRGB);
+      const g = newGroupNode([lightNode, skyNode]);
+      g.name = 'Sky Replacement Group';
+      // above everything that makes up the photo: the top of the current list
+      const { list } = locate(state.active);
+      list.push(g);
+      state.active = skyId;
+      state.maskEdit = false;
+    });
+    renderLayers();
+    viewport.requestDraw();
+    flash('Sky replaced — paint the Sky layer\'s mask to fix edges, or change the Foreground Lighting opacity');
+  } catch (err) {
+    flash(`Couldn't replace the sky: ${err.message}`);
+  } finally {
+    if (tmp >= 0) e.destroyLayer(tmp);
+  }
+}
+
 // ---- AI subject (Remove Background, Select Subject) ----
 
 // Where the model's soft answer meets the image: sharpen it against the real edges.
-const refineRadiusFor = (w, h) => Math.max(3, Math.min(32, Math.round((Math.max(w, h) / 320) * 2)));
+const refineRadiusFor = (w, h) => Math.max(2, Math.min(16, Math.round((Math.max(w, h) / 1024) * 2))); // IS-Net works at 1024, so its edges are already close
 
 // A temporary layer whose alpha is `mask`, for turning a mask into a selection.
 function maskLayer(mask, w, h) {
@@ -3879,6 +5079,7 @@ function drawOverlay(ctx) {
     }
   };
 
+  if (drag?.type === 'remove' || removeBusy) drawRemoveStroke(ctx, drag?.type === 'remove' ? drag : removeBusy);
   if (drag?.type === 'marquee') {
     const r = marqueeRect(drag);
     const a = viewport.toScreen(r.x, r.y);
@@ -4475,6 +5676,7 @@ const selectedAction = () => actions.find((a) => a.id === actionSel?.id) ?? null
 function showTab(name) {
   document.querySelectorAll('#dock .tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === name));
   document.querySelectorAll('#dock .tab-pane').forEach((p) => { p.hidden = p.dataset.pane !== name; });
+  if (name === 'channels') renderChannels();
 }
 
 function renderActions() {
@@ -5233,6 +6435,7 @@ function bindCanvas() {
         drag = { type: 'pick' };
         return pickColor(p);
       case 'brush':
+      case 'mixer':
       case 'eraser':
         capture();
         if (e.altKey) {
@@ -5282,6 +6485,9 @@ function bindCanvas() {
       case 'quicksel':
         capture();
         return startQuickSelect(p, e);
+      case 'remove':
+        capture();
+        return startRemove(p);
       case 'bucket':
         return bucketAt(p);
       case 'magiceraser':
@@ -5354,7 +6560,7 @@ function bindCanvas() {
         return pickColor(p);
       case 'stroke': {
         const events = e.getCoalescedEvents?.() ?? [];
-        for (const ev of events.length ? events : [e]) strokeTo(viewport.toDoc(ev.clientX, ev.clientY), pressureOf(ev));
+        for (const ev of events.length ? events : [e]) strokeMove(viewport.toDoc(ev.clientX, ev.clientY), pressureOf(ev));
         return updateBrushCursor();
       }
       case 'marquee': {
@@ -5382,6 +6588,12 @@ function bindCanvas() {
       case 'shape':
         Object.assign(drag, { cur: snapP(p), shift: e.shiftKey, alt: e.altKey });
         return viewport.requestDraw();
+      case 'remove': {
+        const events = e.getCoalescedEvents?.() ?? [];
+        for (const ev of events.length ? events : [e]) { const q = viewport.toDoc(ev.clientX, ev.clientY); drag.pts.push(q.x, q.y); }
+        viewport.requestDraw();
+        return updateBrushCursor();
+      }
       case 'quicksel': {
         const events = e.getCoalescedEvents?.() ?? [];
         for (const ev of events.length ? events : [e]) quickSelectTo(viewport.toDoc(ev.clientX, ev.clientY));
@@ -5443,6 +6655,7 @@ function bindCanvas() {
       case 'gradient': return finishGradient();
       case 'patch': return finishPatch();
       case 'quicksel': return finishQuickSelect();
+      case 'remove': return finishRemove();
       case 'pen-handle':
       case 'direct': return pathDragEnd();
       case 'shape': return finishShape();
@@ -5917,6 +7130,7 @@ function bindLayersPanel() {
 /* ---------------------------------------------------------------- */
 
 function renderHistory() {
+  renderChannels();
   const list = $('#history-list');
   list.innerHTML = '';
   const items = [{ label: state.firstLabel }, ...history.entries];
@@ -5940,6 +7154,7 @@ function renderHistory() {
 
 let flashTimer;
 function flash(msg) {
+  if (msg) logLine('status', [msg]);
   $('#status-msg').textContent = msg;
   clearTimeout(flashTimer);
   if (msg) flashTimer = setTimeout(() => { $('#status-msg').textContent = ''; }, 3500);
@@ -7315,7 +8530,7 @@ const VIEW_COMMAND_SET = new Set(['view-rulers', 'view-guides', 'view-grid', 'vi
 
 const rgbOfHex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) || 0);
 const BLEND_OPTIONS = () => BLEND_MODES.slice(0, PASS_THROUGH).map(([, label], i) => `<option value="${i}">${label}</option>`).join('');
-let lastFill = { use: 'fg', color: '#808080', mode: 0, opacity: 100, preserve: 0, allLayers: 0 };
+let lastFill = { use: 'fg', color: '#808080', mode: 0, opacity: 100, preserve: 0, allLayers: 0, method: 'ai' };
 let lastStroke = { width: 3, color: null, position: 'center', mode: 0, opacity: 100, preserve: 0 };
 
 // Bind inputs with data-k to `values` (numbers stay numbers, checkboxes 0/1).
@@ -7343,6 +8558,8 @@ async function fillCommand() {
           ${onMask ? '' : '<option value="content">Content-Aware</option>'}
           <option value="gray">50% Gray</option><option value="black">Black</option><option value="white">White</option></select></label>
         <label class="field choice" data-show="color"><span class="lbl">Color</span><input type="color" data-k="color"></label>
+        <label class="field choice" data-show="content"><span class="lbl">Method</span><select data-k="method">
+          <option value="ai">AI (fast, best for objects and people)</option><option value="patch">Classic (best for repeating texture)</option></select></label>
         <label class="field choice" data-show="content"><input type="checkbox" data-k="allLayers"> <span>Sample all layers</span></label>
         <div class="form-note" data-show="content">Fills the selection with texture taken from the rest of the image, as if what was there had never been. Select a little around the thing you want gone.</div>
         <label class="field choice" data-show="blend"><span class="lbl">Mode</span><select data-k="mode" data-num>${BLEND_OPTIONS()}</select></label>
@@ -7365,6 +8582,22 @@ async function fillCommand() {
     flash('Filling…');
     await new Promise((r) => setTimeout(r, 30)); // let the message show
     if (v.allLayers) viewport.flush();
+    if ((v.method ?? 'ai') === 'ai') {
+      try {
+        const sel = selectionHole();
+        if (sel) {
+          document.body.classList.add('busy');
+          await aiFillHole('Content-Aware Fill', sel.box, sel.hole, !!v.allLayers);
+          engine.deselect();
+          viewport.requestDraw();
+          return flash('');
+        }
+      } catch (err) {
+        console.warn('AI fill unavailable, using the classic one:', err);
+      } finally {
+        document.body.classList.remove('busy');
+      }
+    }
     let ok = false;
     pixelEdit('Content-Aware Fill', () => { ok = engine.contentAwareFill(state.active, { allLayers: !!v.allLayers }); });
     return flash(ok ? '' : "There isn't enough of the image around the selection to fill it from");
@@ -7419,7 +8652,7 @@ async function strokeCommand() {
 /* Right-click menus                                                 */
 /* ---------------------------------------------------------------- */
 
-const BRUSH_TOOLS = ['brush', 'eraser', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'clone', 'heal', 'spotheal', 'redeye', 'quicksel'];
+const BRUSH_TOOLS = ['brush', 'mixer', 'eraser', 'blur', 'sharpen', 'smudge', 'dodge', 'burn', 'clone', 'heal', 'spotheal', 'redeye', 'quicksel'];
 let styleClip = null; // Copy Layer Style
 
 const cmdItem = (label, cmd, extra = {}) => ({ label, run: () => runCommand(cmd), ...extra });

@@ -53,14 +53,31 @@ const approvedPaths = new Set();
 
 const send = (cmd) => win && win.webContents.send('menu', cmd);
 
+// Custom keyboard shortcuts (Edit › Preferences › Shortcuts): { command: accelerator | '' }.
+const SHORTCUTS_FILE = () => path.join(app.getPath('userData'), 'shortcuts.json');
+let shortcutOverrides = {};
+const defaultAccels = {}; // command -> the built-in accelerator
+const menuChecks = {};    // remembered so a rebuilt menu keeps its check marks
+const ACCEL_OK = /^((CmdOrCtrl|Alt|Shift)\+)*([A-Z0-9]|F\d{1,2}|Plus|Up|Down|Left|Right|Home|End|PageUp|PageDown|Insert|Delete|Backspace|Space|Enter|Esc|Tab|num\d|[=\-,./;'[\]\\`])$/;
+function loadShortcuts() {
+  try {
+    const v = JSON.parse(require('fs').readFileSync(SHORTCUTS_FILE(), 'utf8'));
+    shortcutOverrides = Object.fromEntries(Object.entries(v ?? {}).filter(([k, a]) => typeof k === 'string' && typeof a === 'string' && (a === '' || ACCEL_OK.test(a))));
+  } catch { shortcutOverrides = {}; }
+}
+const accelFor = (cmd, accelerator) => {
+  if (cmd && !(cmd in defaultAccels)) defaultAccels[cmd] = accelerator ?? null;
+  return cmd && cmd in shortcutOverrides ? shortcutOverrides[cmd] || undefined : accelerator;
+};
+
 function buildMenu() {
   const isMac = process.platform === 'darwin';
-  const item = (label, accelerator, cmd, extra = {}) => ({ label, accelerator, id: cmd, click: () => send(cmd), ...extra });
+  const item = (label, accelerator, cmd, extra = {}) => ({ label, accelerator: extra.registerAccelerator === false ? accelerator : accelFor(cmd, accelerator), id: cmd, click: () => send(cmd), ...extra });
   // Shortcuts that also mean something inside text fields are handled by the
   // renderer instead, so they're shown in the menu but not registered here.
   const shown = { registerAccelerator: false };
   // A checkbox item; the renderer owns the state and reports it back (menu:checks).
-  const check = (label, accelerator, cmd) => ({ label, accelerator, type: 'checkbox', id: cmd, click: () => send(cmd) });
+  const check = (label, accelerator, cmd) => ({ label, accelerator: accelFor(cmd, accelerator), type: 'checkbox', id: cmd, checked: !!menuChecks[cmd], click: () => send(cmd) });
   const template = [
     ...(isMac ? [{ role: 'appMenu' }] : []),
     {
@@ -88,6 +105,8 @@ function buildMenu() {
         item('Send to C&utline…', undefined, 'send-cutline'),
         item('Lin&ked Graphics…', undefined, 'links'),
         item('Export as P&SD…', undefined, 'export-psd'),
+        item('Export as &TIFF…', undefined, 'export-tiff'),
+        item('Export as 16-bit P&NG…', undefined, 'export-png16'),
         { type: 'separator' },
         { label: 'A&utomate', submenu: [
           item('&Batch…', undefined, 'batch'),
@@ -115,6 +134,7 @@ function buildMenu() {
         item('Fill with &Background', 'CmdOrCtrl+Backspace', 'fill-bg', shown),
         item('C&lear', 'Delete', 'clear', shown),
         item('F&ill…', 'Shift+F5', 'fill-dialog'),
+        item('Sk&y Replacement…', undefined, 'sky-replace'),
         item('&Stroke…', undefined, 'stroke-dialog'),
         { type: 'separator' },
         item('Free &Transform', 'CmdOrCtrl+T', 'free-transform'),
@@ -136,6 +156,8 @@ function buildMenu() {
             item('Flip &Vertical', undefined, 'tf-flip-v'),
           ],
         },
+        { type: 'separator' },
+        item('Pr&eferences…', 'CmdOrCtrl+,', 'preferences'),
       ],
     },
     {
@@ -146,6 +168,7 @@ function buildMenu() {
         item('&Image Size…', 'CmdOrCtrl+Alt+I', 'image-size'),
         item('&Crop to Selection', undefined, 'crop-selection'),
         item('&Trim to Content (All Frames)…', 'CmdOrCtrl+Alt+X', 'trim-content'),
+        item('&Upscale (AI)…', undefined, 'upscale-ai'),
         {
           label: 'Image &Rotation',
           submenu: [
@@ -280,6 +303,7 @@ function buildMenu() {
         item('&Load Selection from Mask', undefined, 'mask-load-sel'),
         { type: 'separator' },
         item('&Subject', undefined, 'select-subject'),
+        item('Color &Range…', undefined, 'color-range'),
         item('&Refine Edge…', 'CmdOrCtrl+Alt+R', 'refine-edge'),
         { type: 'separator' },
         item('&Feather…', 'Shift+F6', 'feather'),
@@ -358,6 +382,18 @@ function buildMenu() {
         check('&Rulers', 'CmdOrCtrl+R', 'view-rulers'),
         check('&Timeline', 'CmdOrCtrl+Alt+K', 'view-timeline'),
         check('&Onion Skin', undefined, 'onion-skin'),
+        { type: 'separator' },
+        check('&Proof Colors (CMYK)', 'CmdOrCtrl+Alt+Y', 'proof-colors'),
+        check('Gamut &Warning', 'CmdOrCtrl+Shift+Y', 'gamut-warning'),
+        {
+          label: '&Channel',
+          submenu: [
+            { ...check('&RGB', 'CmdOrCtrl+2', 'channel-rgb'), checked: true },
+            check('R&ed', 'CmdOrCtrl+3', 'channel-r'),
+            check('&Green', 'CmdOrCtrl+4', 'channel-g'),
+            check('&Blue', 'CmdOrCtrl+5', 'channel-b'),
+          ],
+        },
         {
           label: '&Show',
           submenu: [
@@ -394,10 +430,37 @@ function buildMenu() {
       ],
     },
     {
+      label: '&Window',
+      submenu: [
+        {
+          label: '&Workspace',
+          submenu: [
+            item('&Essentials', undefined, 'workspace-essentials'),
+            item('&Photography', undefined, 'workspace-photo'),
+            item('P&ainting', undefined, 'workspace-painting'),
+            item('&Streamer', undefined, 'workspace-streamer'),
+            { type: 'separator' },
+            item('&New Workspace…', undefined, 'workspace-save'),
+            item('&Manage Workspaces…', undefined, 'workspace-manage'),
+          ],
+        },
+        { type: 'separator' },
+        item('&Layers', 'F7', 'show-layers'),
+        item('&History', undefined, 'show-history'),
+        item('&Channels', undefined, 'show-channels'),
+        item('&Paths', undefined, 'show-paths'),
+        item('&Actions', 'Alt+F9', 'show-actions'),
+      ],
+    },
+    {
       label: '&Help',
       submenu: [
         item('&Search Commands…', 'CmdOrCtrl+K', 'command-search'),
         item('&Keyboard Shortcuts', 'CmdOrCtrl+/', 'shortcuts'),
+        { type: 'separator' },
+        item('Take the &Tour', undefined, 'tour'),
+        check('Show Tool &Tips', undefined, 'tips-toggle'),
+        item('&Report a Problem…', undefined, 'report-problem'),
         { type: 'separator' },
         item('Check for &Updates…', undefined, 'check-updates'),
         { label: '&Release Notes', click: () => shell.openExternal(`https://github.com/${pkg.updates.owner}/${pkg.updates.repo}/releases`) },
@@ -456,7 +519,7 @@ function createWindow() {
   win.loadURL('strata://app/index.html');
 }
 
-const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif'];
+const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'avif', 'tif', 'tiff'];
 const OPEN_FILTERS = {
   any: [
     { name: 'Strata projects, PSDs & images', extensions: ['strata', 'psd', ...IMAGE_EXT] },
@@ -471,14 +534,27 @@ const OPEN_FILTERS = {
   ],
   actions: [{ name: 'Strata actions', extensions: ['strata-actions', 'json'] }],
   cube: [{ name: 'Color lookup tables', extensions: ['cube'] }],
+  abr: [{ name: 'Photoshop brushes', extensions: ['abr'] }],
 };
 const SAVE_FILTERS = {
   project: [{ name: 'Strata project', extensions: ['strata'] }],
   png: [{ name: 'PNG image', extensions: ['png'] }],
   psd: [{ name: 'Photoshop document', extensions: ['psd'] }],
   gif: [{ name: 'Animated GIF', extensions: ['gif'] }],
+  tiff: [{ name: 'TIFF image', extensions: ['tif', 'tiff'] }],
   actions: [{ name: 'Strata actions', extensions: ['strata-actions', 'json'] }],
 };
+
+// User brush presets and imported tips live in userData/brushes.json.
+const BRUSHES_FILE = () => path.join(app.getPath('userData'), 'brushes.json');
+ipcMain.handle('brushes:load', async () => { try { return await fs.readFile(BRUSHES_FILE(), 'utf8'); } catch { return null; } });
+ipcMain.handle('brushes:save', async (_e, json) => {
+  if (typeof json !== 'string' || json.length > 64 * 1024 * 1024) throw new Error('Brush library too large');
+  const tmp = BRUSHES_FILE() + '.tmp';
+  await fs.writeFile(tmp, json);
+  await fs.rename(tmp, BRUSHES_FILE());
+  return true;
+});
 
 ipcMain.handle('engine:load', (_e, variant) =>
   fs.readFile(path.join(RENDERER_DIR, variant === 'mt' ? 'strata-mt.wasm' : 'strata.wasm')));
@@ -493,7 +569,7 @@ ipcMain.handle('file:open', async (_e, kind) => {
 });
 
 // ---- Files opened from Explorer: "Open with", double-clicking a .strata file, dropping onto the icon ----
-const OPENABLE = /\.(strata|psd|png|jpe?g|webp|gif|bmp|avif)$/i;
+const OPENABLE = /\.(strata|psd|png|jpe?g|webp|gif|bmp|avif|tiff?)$/i;
 function fileFromArgs(argv) {
   return argv.slice(1).find((a) => !a.startsWith('-') && OPENABLE.test(a)) ?? null;
 }
@@ -815,12 +891,43 @@ ipcMain.handle('menu:commands', () => {
       if (it.type === 'separator' || !it.visible) continue;
       const label = (it.label || '').replace(/&(?!&)/g, '').replace(/&&/g, '&');
       if (it.submenu) walk(it.submenu.items, [...trail, label]);
-      else if (it.id && !it.role) out.push({ id: it.id, label, path: trail, accel: it.accelerator ?? null, type: it.type, checked: !!it.checked, enabled: it.enabled });
+      else if (it.id && !it.role && !out.some((o) => o.id === it.id)) {
+        out.push({ id: it.id, label, path: trail, accel: it.accelerator ?? null, def: defaultAccels[it.id] ?? it.accelerator ?? null,
+          fixed: it.registerAccelerator === false, type: it.type, checked: !!it.checked, enabled: it.enabled });
+      }
     }
   };
   const menu = Menu.getApplicationMenu();
   if (menu) walk(menu.items, []);
   return out;
+});
+
+ipcMain.handle('shortcuts:set', async (_e, overrides) => {
+  const clean = {};
+  for (const [k, a] of Object.entries(overrides ?? {})) if (typeof k === 'string' && k.length < 80 && typeof a === 'string' && (a === '' || ACCEL_OK.test(a))) clean[k] = a;
+  shortcutOverrides = clean;
+  await fs.writeFile(SHORTCUTS_FILE(), JSON.stringify(clean, null, 2));
+  buildMenu();
+  return true;
+});
+
+// Help › Report a Problem
+ipcMain.handle('app:info', () => ({
+  version: pkg.version, build: pkg.buildStamp ?? '', electron: process.versions.electron, chrome: process.versions.chrome,
+  os: `${process.platform} ${require('os').release()} (${process.arch})`, cpu: `${require('os').cpus()[0]?.model ?? '?'} × ${require('os').cpus().length}`,
+  memory: `${Math.round(require('os').totalmem() / 1073741824)} GB (${Math.round(require('os').freemem() / 1073741824)} GB free)`,
+  gpu: Object.entries(app.getGPUFeatureStatus?.() ?? {}).filter(([k]) => /gpu_compositing|webgl|webgpu|rasterization|video_decode/.test(k)).map(([k, v]) => `${k}=${v}`).join(', '),
+}));
+ipcMain.handle('report:open', (_e, url) => {
+  const ok = typeof url === 'string' && url.startsWith(`https://github.com/${pkg.updates.owner}/${pkg.updates.repo}/issues/new?`) && url.length < 16000;
+  if (ok) shell.openExternal(url);
+  return ok;
+});
+ipcMain.handle('report:save', async (_e, text) => {
+  const r = await dialog.showSaveDialog(win, { defaultPath: 'Strata problem report.txt', filters: [{ name: 'Text', extensions: ['txt'] }] });
+  if (r.canceled || !r.filePath) return null;
+  await fs.writeFile(r.filePath, String(text));
+  return path.basename(r.filePath);
 });
 
 ipcMain.on('win:close', () => {
@@ -831,6 +938,7 @@ ipcMain.on('win:close', () => {
 ipcMain.on('menu:checks', (_e, checks) => {
   const menu = Menu.getApplicationMenu();
   for (const [id, on] of Object.entries(checks ?? {})) {
+    menuChecks[id] = !!on;
     const it = menu?.getMenuItemById(id);
     if (it) it.checked = !!on;
   }
@@ -911,6 +1019,7 @@ if (process.platform === 'win32') app.setAppUserModelId('com.resrge.strata');
 
 app.whenReady().then(() => {
   serveRenderer();
+  loadShortcuts();
   buildMenu();
   createWindow();
   scheduleUpdateChecks();

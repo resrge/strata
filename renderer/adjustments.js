@@ -582,10 +582,12 @@ export function openAdjustment(kind, ctx) {
  * A modal with a custom form. build(box, values) fills #adj-fields and keeps `values` updated.
  * Resolves to the values on OK, or null on Cancel.
  */
-export function askForm({ title, values, build }) {
+export function askForm({ title, values, build, okLabel = null }) {
   return new Promise((resolve) => {
     const dlg = $('#adj-dialog');
     $('#adj-title').textContent = title;
+    const okBtn = dlg.querySelector('button[value="ok"]'), okText = okBtn?.textContent;
+    if (okBtn && okLabel) okBtn.textContent = okLabel;
     $('#adj-histogram').hidden = true;
     build($('#adj-fields'), values);
     const previewLabel = $('#adj-preview').parentElement;
@@ -596,6 +598,7 @@ export function askForm({ title, values, build }) {
     dlg.addEventListener('close', function onClose() {
       dlg.removeEventListener('close', onClose);
       previewLabel.hidden = false;
+      if (okBtn && okLabel) okBtn.textContent = okText;
       resolve(dlg.returnValue === 'ok' ? values : null);
     });
   });

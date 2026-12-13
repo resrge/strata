@@ -23,6 +23,31 @@ npm start
 
 ## Features
 
+**New in 0.20 — on-device AI, brushes, pro color, settings**
+- *AI (runs on this computer — no upload, no account; the models ship with the installer):*
+  - Sharper Remove Background and Select Subject (IS-Net, looks at a 1024 px copy instead of 320 px).
+  - Remove tool (J): paint over a person, wire, logo or text; when you let go it's filled in.
+  - Edit › Fill › Content-Aware has a new **AI (fast)** method (MI-GAN), best for objects and people; Classic is still there for repeating texture.
+  - Image › Upscale (AI): 2× or 4× with real added detail (Real-ESRGAN), into a new tab, with progress and Cancel.
+  - Edit › Sky Replacement: finds the sky and puts a new one in (Clear Blue, Golden Hour, Sunset, Dusk, Night Stars, Overcast, or your own photo) as a group with an editable mask plus a Foreground Lighting layer that tints the scene to match.
+- *Brushes:*
+  - Brush presets in the options bar, with stroke previews: Hard/Soft Round, Airbrush, Inking Pen, Pencil, Marker, Chalk, Charcoal, Spatter, Watercolor Wash, Grass, Sparkles.
+  - Pen pressure for size and/or opacity, and Smoothing for steady lines.
+  - Mixer Brush (B): blends your color with the paint already there (Wet, Load, Mix).
+  - Import Photoshop `.abr` brushes (sampled tips, versions 1, 2, 6 and 10) and save your own presets.
+- *Pro color:*
+  - Channels tab (Red, Green, Blue; Ctrl+2…5): view one channel, Ctrl-click to load it as a selection.
+  - Select › Color Range: click colors in the preview (Shift adds, Alt removes) with Fuzziness, or pick Reds…Magentas, Highlights, Midtones, Shadows, Skin Tones.
+  - View › Proof Colors (Ctrl+Alt+Y, approximate U.S. Web Coated SWOP) and Gamut Warning (Ctrl+Shift+Y).
+  - Opens 16-bit PNGs and TIFFs (8/16-bit, uncompressed, LZW, ZIP, PackBits, tiled), brought into 8 bits with dithering. File › Export as TIFF (8 or 16-bit) and Export as 16-bit PNG.
+  - Photos with a Display P3 / Adobe RGB profile are converted to sRGB (or left alone — Preferences › Color), and the status bar says which. PNG exports are tagged sRGB.
+- *Learn & settings:*
+  - Edit › Preferences (Ctrl+,): General, Interface, Performance, Color and Shortcuts.
+  - Custom keyboard shortcuts for every menu command and tool, with conflict checks.
+  - Workspaces (top-right, or Window › Workspace): Essentials, Photography, Painting, Streamer, or save your own.
+  - A short first-run tour (Help › Take the Tour) and a tip the first time you use each tool.
+  - Help › Report a Problem: fills in a GitHub issue with version, system and the recent log (no pictures; user names taken out of paths).
+
 **Speed**
 - The engine runs on every CPU core: full recomposites (opening files, changing a group or adjustment layer, zooming out on big images) and Gaussian Blur / Unsharp Mask are split across worker threads that share the engine's memory. The status bar shows how many threads are in use.
 - Threaded and single-threaded results are bit-for-bit identical (the tests check this), and small updates such as brush strokes stay on the main thread where they're quickest.
@@ -45,7 +70,7 @@ npm start
 
 **Documents and tabs**
 - Several documents open at once, one tab each, above the canvas. Each has its own layers, undo history and zoom. Ctrl+Tab / Ctrl+Shift+Tab switch, Ctrl+W closes, middle-click a tab closes it, drag tabs to reorder, right-click for Close Others / Close All / Duplicate. Dropping an image on the tab bar opens it as a new document (drop it on the canvas to add it as a layer). Opening a file that's already open switches to it.
-- Autosave for crash recovery: unsaved documents are copied to Strata's recovery folder about 30 seconds after they change. If Strata or Windows goes down, the Home screen offers them back next time (Restore / Discard). Closing normally removes the copies.
+- Autosave for crash recovery: unsaved documents are copied to Strata's recovery folder about 30 seconds after they change (Preferences › General sets how often, or turns it off). If Strata or Windows goes down, the Home screen offers them back next time (Restore / Discard). Closing normally removes the copies.
 - The canvas stays centered when the window is resized, maximized or snapped; in "fit on screen" it refits.
 - New, Open (images or `.strata` projects), Place Image as Layer (or drag and drop), Save / Save As (`.strata`), Export PNG.
 - `.strata` keeps every layer, name, blend mode, opacity, visibility, layer mask, editable text, layer style, group and adjustment layer. It's gzip-compressed and stores only non-empty tiles.
@@ -173,7 +198,7 @@ npm start
 
 **Smart selections**
 - Quick Selection (W, grouped with the Magic Wand): paint over what you want and the selection grows out to its edges. Keep painting to add; Alt-paint removes. [ ] change the brush size.
-- Select > Subject (or the Select Subject button on the Quick Selection and Magic Wand options bar): picks out the main subject automatically with a small on-device AI model (U²-Net), then snaps the edge to the full-size image. If the model can't load, it falls back to the older color-and-contrast method.
+- Select > Subject (or the Select Subject button on the Quick Selection and Magic Wand options bar): picks out the main subject automatically with an on-device AI model (IS-Net), then snaps the edge to the full-size image. If the model can't load, it falls back to the older color-and-contrast method.
 - Select > Refine Edge… (Ctrl+Alt+R): pulls a rough selection onto the real edges nearby, with Radius, Contrast and Shift Edge, and a live preview.
 
 **Selections** (painting, fills, adjustments, filters and Clear all stay inside them)
@@ -234,7 +259,13 @@ npm start
 - The transform preview ignores the layer's blend mode and draws above higher layers until applied.
 - Moving or transforming only selected pixels doesn't move the layer mask with them.
 - Surface Blur and big-radius Median slow down on very large images (a 6-megapixel photo takes about a second on two cores); the preview waits until you stop dragging.
-- Remove Background and Select Subject use a small model (4.6 MB) looking at a 320 × 320 copy of the image: very thin details (hair strands, whiskers) can be lost or soft. Touch up the mask with a brush, or use Select › Refine Edge.
+- Remove Background and Select Subject look at a 1024 × 1024 copy of the image: single hair strands on big photos can still come out soft. Touch up the mask with a brush, or use Select › Refine Edge.
+- The Remove tool and AI Content-Aware Fill work at 512 × 512 around the hole: removing something very large from a big photo comes out softer than the rest. Remove big things in a few smaller strokes.
+- Upscale (AI) takes images up to 2048 px on the long side; it runs on the CPU, so a 1000 × 1000 image takes about half a minute.
+- Sky Replacement looks for a smooth sky joined to the top edge; busy skies (dense trees against sky, fences) may need the Sky mask painted.
+- Strata edits in 8 bits per channel. 16-bit files open (dithered) and export, but editing is 8-bit; CMYK proofing is an approximation, not an ICC conversion.
+- Custom shortcuts for commands that also work in text boxes (Undo, Copy, Paste…) can't be changed.
+- The AI models make the installer about 100 MB bigger.
 - Each open document has its own engine, so many big documents at once use a lot of memory.
 - Moving selected pixels leaves a transparent hole, even on the Background layer (Photoshop fills it with the background color).
 - Merging a Pass Through group composites it on its own, so blend modes and adjustments inside it stop affecting the layers below (Photoshop does the same; Strata warns you).

@@ -15,6 +15,7 @@
       <span>Looks &amp; Effects</span>
     </button>
     <div id="tool-options"></div>
+    <select id="workspace-pick" title="Workspace — panel layout, tabs and tool for the kind of work you're doing"></select>
     <button id="update-btn" class="update-btn" hidden></button>
   </header>
 
@@ -146,11 +147,16 @@
       <section class="panel" id="dock">
         <nav class="tabs" role="tablist">
           <button data-tab="history" class="on" role="tab">History</button>
+          <button data-tab="channels" role="tab">Channels</button>
           <button data-tab="paths" role="tab">Paths</button>
           <button data-tab="actions" role="tab">Actions</button>
         </nav>
         <div class="tab-pane" data-pane="history">
           <ol id="history-list"></ol>
+        </div>
+        <div class="tab-pane" data-pane="channels" hidden>
+          <ol id="channel-list"></ol>
+          <div class="channel-note">Click to view one channel · Ctrl-click to load it as a selection</div>
         </div>
         <div class="tab-pane" data-pane="paths" hidden>
           <ol id="path-list"></ol>
