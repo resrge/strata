@@ -42,6 +42,17 @@
     <button class="home-close" data-home="close" title="Go to the editor (Esc)" aria-label="Close Home">×</button>
   </section>
 
+  <dialog id="palette" aria-label="Search commands">
+    <input id="palette-input" type="text" placeholder="Search commands, tools, templates…" autocomplete="off" spellcheck="false">
+    <ul id="palette-list" role="listbox"></ul>
+    <div class="palette-foot"><span>↑↓ to choose · Enter to run · Esc to close</span><button type="button" data-palette-shortcuts>All keyboard shortcuts (Ctrl+/)</button></div>
+  </dialog>
+
+  <dialog id="shortcuts" aria-label="Keyboard shortcuts">
+    <header><h3>Keyboard shortcuts</h3><input id="shortcuts-filter" type="text" placeholder="Filter…" autocomplete="off"><button type="button" class="home-close" data-close-shortcuts aria-label="Close">×</button></header>
+    <div id="shortcuts-body"></div>
+  </dialog>
+
   <main id="workspace">
     <nav id="toolbar" aria-label="Tools">
       <div id="tools"></div>
@@ -78,6 +89,9 @@
         <button class="tl-btn" data-tl="duplicate" title="Duplicate frame"><svg viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg></button>
         <button class="tl-btn" data-tl="delete" title="Delete frame"><svg viewBox="0 0 24 24"><path d="M9 3h6l1 2h4v2H4V5h4zm-3 6h12l-1 12H7z"/></svg></button>
         <button class="tl-btn" data-tl="more" title="More frame commands"><svg viewBox="0 0 24 24"><path d="M5 10a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm7 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm7 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/></svg></button>
+        <span class="tl-sep"></span>
+        <button class="tl-btn" id="tl-onion" data-tl="onion" title="Onion skin: show the frames before and after faintly (O while the timeline has focus)"><svg viewBox="0 0 24 24"><circle cx="9" cy="12" r="6" fill="none" stroke="currentColor" stroke-width="1.6" opacity=".5"/><circle cx="15" cy="12" r="6" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
+        <button class="btn tl-animate" data-tl="animate" title="Make an animation from the selected layer: Bounce, Shake, Spin, Pulse…">Animate…</button>
         <span id="tl-info"></span>
         <span class="spacer"></span>
         <button class="btn tl-twitch" data-tl="twitch" title="Resize and check for Twitch or Discord, then save">Export for Stream…</button>
@@ -258,6 +272,10 @@
           <div class="tw-tabs" role="radiogroup" aria-label="Platform">
             <label><input type="radio" name="tw-platform" value="twitch"><span>Twitch</span></label>
             <label><input type="radio" name="tw-platform" value="discord"><span>Discord</span></label>
+            <label><input type="radio" name="tw-platform" value="youtube"><span>YouTube</span></label>
+            <label><input type="radio" name="tw-platform" value="kick"><span>Kick</span></label>
+            <label><input type="radio" name="tw-platform" value="7tv"><span>7TV</span></label>
+            <label><input type="radio" name="tw-platform" value="bttv"><span>BTTV</span></label>
           </div>
           <div class="tw-seg" id="tw-targets" role="radiogroup" aria-label="What you're making"></div>
           <label class="tw-row" id="tw-mode-row">Upload mode

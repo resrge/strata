@@ -133,12 +133,26 @@ npm start
 - Crop has a "Delete cropped pixels" option: turn it off to keep what's cut away on the layers.
 - Image > Reveal All grows the canvas to show everything. Saved in `.strata` files.
 
+**Animate** (Layer › Animate, or Animate… on the timeline)
+- One click turns the selected layer into an animation: Bounce, Shake, Spin, Pulse, Wiggle, Jelly, Float or Pop in, with a live preview, a strength slider, frame count and frame time. "Keep inside the canvas" shrinks the motion if it would go off the edge (handy for emotes).
+- Custom Motion: set where it starts and ends — position, size, angle and opacity — pick the easing (ease in/out, overshoot, bounce…) and ping-pong, and Strata makes the frames in between.
+- Works with layer masks, so Remove Background then Bounce makes an animated emote from a photo. Every frame is its own layer; the original stays, hidden; one undo removes it all.
+- Onion skin (the button on the timeline, or View › Onion Skin): the frames before and after show faintly while you draw.
+
+**Send to Metrr Studio / Cutline** (File menu)
+- Sends the document (every frame, if it's animated) to Metrr Studio as a source, or to Cutline as media. It stays linked: it updates there every time you save here, or a moment after every change in Live mode. File › Linked Graphics… updates, switches or stops links. The links are saved in the .strata file. In Metrr and Cutline, right-click it → Edit in Strata. (How it works: docs/strata-link.md.)
+
+**Find anything**
+- Help › Search Commands (Ctrl+K): type a few letters of any menu command, tool, animation or template and press Enter.
+- Help › Keyboard Shortcuts (Ctrl+/): every shortcut on one page, with a filter.
+
 **Animation, Twitch emotes and Discord stickers**
 - Timeline (View › Timeline, Ctrl+Alt+K): frame animation like Photoshop's. Each frame picks which layers show and how long it stays up; play it, step through, duplicate, delete, reorder (right-click a frame), reverse, set one frame's delay or all of them (in seconds or fps). Make Frames From Layers turns each layer into a frame.
 - Open an animated GIF, WebP or PNG and each frame becomes a layer, with its timing kept. Animations are saved in `.strata` files and undo like any other edit.
 - File › Save Animated GIF: one shared palette (up to 256 colors), optional dithering, looping, and frames that store only what changed, so files stay small.
 - New Document › Stream presets: Twitch emote (448 px), animated emote (224 px, with a timeline), sub badge (288 px), Twitch panel, overlay. Emote and badge presets start transparent.
 - File › Export for Stream (Ctrl+Alt+T), also on the timeline. **Twitch** tab: pick emote, animated emote or sub badge, and manual (three sizes) or auto-resize (one file). It resizes cleanly (sharpening the small sizes if you like), pads to a square, keeps animated emotes to 60 frames, and picks the most colors that fit the size limit. You see each size playing at real size in a dark and a light chat line, and a checklist before saving: square, format, sizes, file size against Twitch's limit (1 MB, 512 KB per size for manual animated, 25 KB for badges), frame count, frame timing (GIF steps are 0.01 s, and browsers slow anything under 0.02 s), the loop's length and speed, rapid flashing (more than 3 a second), and a solid background. Files are saved into a folder you pick, named like `name_112.png`.
+- **YouTube** (channel emoji, 480 px PNG under 1 MB, 3–10 letter names), **Kick** (500 px PNG or GIF under 1 MB), **7TV** (PNG, or full-color animated PNG, under 7 MB) and **BetterTTV** (112 px PNG or GIF under 1 MB) tabs too.
 - **Discord** tab in the same dialog: emoji (128 px PNG, or GIF when animated, under 256 KB) and stickers (exactly 320 × 320, PNG, or APNG when animated, under 512 KB). Checks include the 60 fps sticker limit, with a one-click "Limit to 60 fps" that merges the quickest frames while keeping the loop's length, and the emoji name Discord takes from the file name (2–32 letters, numbers or underscores). Previews show the emoji inline and jumbo, and the sticker at chat size, on Discord's dark and light themes.
 - File › Save Animated PNG (APNG): full color with soft transparency, or a palette for smaller files. Frames store only the area that changed.
 - Frame delays go down to 0.01 s; when saving a GIF (0.02 s floor) or a Discord sticker (60 fps), quicker frames are merged so the loop keeps its length.
@@ -211,7 +225,7 @@ npm start
 
 ## Known limits
 
-- Animation frames switch layers on and off; they don't move layers or change opacity per frame. Saving animation is GIF only (WebP and APNG open but don't save).
+- Animation frames switch layers on and off; motion (Layer › Animate) is made as one layer per frame rather than keyframes you can adjust afterwards. Saving animation is GIF only (WebP and APNG open but don't save).
 - GIF has no partial transparency: soft edges on transparent emotes become solid or clear. Twitch's own converter does the same.
 
 - Pixels outside the canvas are kept for pixel layers (not text or shape layers, which redraw from their outlines). A selection moved past the edge is still cut off, layer masks aren't kept outside the canvas, and merging layers can drop hidden pixels. PSD export leaves them out.

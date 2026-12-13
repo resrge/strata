@@ -10,6 +10,11 @@ contextBridge.exposeInMainWorld('strata', {
   setDirty: (dirty, name) => ipcRenderer.send('doc:dirty', dirty, name),
   closeWindow: () => ipcRenderer.send('win:close'),
   closeAck: () => ipcRenderer.send('win:close-ack'),
+  menuCommands: () => ipcRenderer.invoke('menu:commands'),
+  // Strata Link (Send to Metrr Studio / Cutline)
+  linkWrite: (id, manifest, bytes) => ipcRenderer.invoke('link:write', id, manifest, bytes),
+  linkForget: (id) => ipcRenderer.invoke('link:forget', id),
+  linkReveal: () => ipcRenderer.invoke('link:reveal'),
   // Home screen: recent files (only ones this app opened or saved)
   recentList: () => ipcRenderer.invoke('recent:list'),
   recentOpen: (path) => ipcRenderer.invoke('recent:open', path),

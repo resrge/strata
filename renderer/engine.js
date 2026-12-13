@@ -198,6 +198,7 @@ export class Engine {
   // Small updates (a brush dab) are done right away and returned as a rect; big ones
   // return a Promise of the rect. Either way the pixels are identical.
   compositeDirtyParallel() {
+    if (!this.width) return null; // no document yet (a tab that's still opening)
     if (!this.pool) return this.compositeDirty();
     const prev = this.finishComposite();
     this._threadSetup();

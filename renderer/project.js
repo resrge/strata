@@ -34,7 +34,7 @@ async function gunzip(bytes) {
 export const isProjectFile = (name, bytes) =>
   /\.strata$/i.test(name) || (bytes && bytes[0] === 0x1f && bytes[1] === 0x8b);
 
-export async function encodeProject(engine, layers, { paths = [], guides = [], ppi = 72, anim = null } = {}) {
+export async function encodeProject(engine, layers, { paths = [], guides = [], ppi = 72, anim = null, links = [] } = {}) {
   const tileCount = engine.tileCount;
   const parts = [];
   const header = {
@@ -48,6 +48,7 @@ export async function encodeProject(engine, layers, { paths = [], guides = [], p
     guides, // [{ o: 'v' | 'h', p }] document pixels
     ppi,    // resolution, for rulers in physical units
     anim,   // frame animation: { frames: [{ delay ms, hidden: [layer ids] }], current } or null
+    links,  // Strata Link: graphics sent to Metrr Studio / Cutline [{ id, target, name, mode }]
   };
   const encode = (l) => {
     const entry = { name: l.name, visible: l.visible, opacity: l.opacity, blend: l.blend, tiles: [] };

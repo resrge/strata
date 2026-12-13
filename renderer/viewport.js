@@ -62,6 +62,7 @@ export class Viewport {
     this.antsPhase = 0;
     this.antsTime = 0;
     this.overlay = null;           // (ctx) => void, draws tool previews in screen space
+    this.onion = null;             // [{ canvas, alpha }] neighbouring animation frames (onion skin)
     this.onFrame = null;           // called at the start of every animation frame
 
     const tile = document.createElement('canvas');
@@ -227,6 +228,14 @@ export class Viewport {
     ctx.imageSmoothingEnabled = zoom < 1;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(this.docCanvas, x, y, w, h);
+    if (this.onion) { // onion skin: the neighbouring animation frames, faint
+      ctx.save();
+      for (const o of this.onion) {
+        ctx.globalAlpha = o.alpha;
+        ctx.drawImage(o.canvas, x, y, w, h);
+      }
+      ctx.restore();
+    }
 
     if (zoom >= 12) this.drawPixelGrid(x, y, w, h);
     if (this.ants && !this.antsHidden) this.drawAnts();

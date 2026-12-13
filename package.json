@@ -1,8 +1,8 @@
 {
   "name": "strata",
   "productName": "Strata",
-  "version": "0.18.0",
-  "buildStamp": "20261212",
+  "version": "0.19.0",
+  "buildStamp": "20261213",
   "description": "A layered image editor: Electron UI with a C/WebAssembly engine.",
   "main": "main.js",
   "private": true,

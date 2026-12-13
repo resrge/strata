@@ -17,7 +17,7 @@ import { isApng } from './apng.js';
 export const KB = 1000;
 export const MB = 1000 * 1000;
 
-export const PLATFORMS = { twitch: 'Twitch', discord: 'Discord' };
+export const PLATFORMS = { twitch: 'Twitch', discord: 'Discord', youtube: 'YouTube', kick: 'Kick', '7tv': '7TV', bttv: 'BetterTTV' };
 
 const single = () => '';
 
@@ -36,11 +36,11 @@ export const TARGETS = {
   },
   dEmoji: {
     platform: 'discord', name: 'Emoji', animated: false, format: 'png', sizes: [128], suffix: single,
-    auto: null, manualMaxBytes: 256 * KB, emojiName: true,
+    auto: null, manualMaxBytes: 256 * KB, nameRule: 'discord',
   },
   dEmojiAnim: {
     platform: 'discord', name: 'Animated emoji', animated: true, format: 'gif', sizes: [128], suffix: single,
-    auto: null, manualMaxBytes: 256 * KB, emojiName: true,
+    auto: null, manualMaxBytes: 256 * KB, nameRule: 'discord',
   },
   dSticker: {
     platform: 'discord', name: 'Sticker', animated: false, format: 'png', sizes: [320], suffix: single,
@@ -50,7 +50,53 @@ export const TARGETS = {
     platform: 'discord', name: 'Animated sticker', animated: true, format: 'apng', sizes: [320], suffix: single,
     auto: null, manualMaxBytes: 512 * KB, exact: 320, maxFps: 60,
   },
+  // YouTube channel-membership emoji: JPEG/PNG/GIF under 1 MB, 48 px preferred up to 480 px;
+  // GIFs show as a still. Names are 3–10 letters or numbers.
+  ytEmoji: {
+    platform: 'youtube', name: 'Channel emoji', animated: false, format: 'png', sizes: [480], suffix: single,
+    auto: null, manualMaxBytes: 1000 * KB, nameRule: 'youtube',
+  },
+  // Kick: one square PNG, or GIF when animated, 500 × 500, under 1 MB.
+  kick: {
+    platform: 'kick', name: 'Emote', animated: false, format: 'png', sizes: [500], suffix: single,
+    auto: null, manualMaxBytes: 1000 * KB,
+  },
+  kickAnim: {
+    platform: 'kick', name: 'Animated emote', animated: true, format: 'gif', sizes: [500], suffix: single,
+    auto: null, manualMaxBytes: 1000 * KB,
+  },
+  // 7TV: PNG, APNG, WebP or GIF up to 1000 × 1000 and 7 MB; it makes the chat sizes itself.
+  // Animated ones go out as APNG: full color and soft edges, which GIF can't do.
+  '7tv': {
+    platform: '7tv', name: 'Emote', animated: false, format: 'png', sizes: [512], suffix: single,
+    auto: null, manualMaxBytes: 7000 * KB,
+  },
+  '7tvAnim': {
+    platform: '7tv', name: 'Animated emote', animated: true, format: 'apng', sizes: [256], suffix: single,
+    auto: null, manualMaxBytes: 7000 * KB,
+  },
+  // BetterTTV: PNG, or GIF when animated, 112 × 112 (it shows them at 28 px), under 1 MB.
+  bttv: {
+    platform: 'bttv', name: 'Emote', animated: false, format: 'png', sizes: [112], suffix: single,
+    auto: null, manualMaxBytes: 1000 * KB,
+  },
+  bttvAnim: {
+    platform: 'bttv', name: 'Animated emote', animated: true, format: 'gif', sizes: [112], suffix: single,
+    auto: null, manualMaxBytes: 1000 * KB,
+  },
 };
+
+// Platforms that name the emoji after the file (or have their own naming rule).
+export const NAME_RULES = {
+  discord: { test: (n) => /^\w{2,32}$/.test(n), hint: '2–32 letters, numbers or underscores', why: 'Discord names the emoji after the file' },
+  youtube: { test: (n) => /^[A-Za-z0-9]{3,10}$/.test(n), hint: '3–10 letters or numbers', why: 'YouTube emoji names' },
+};
+
+// What to pick first on a platform: its animated target for an animation, else its first still one.
+export function defaultTarget(platform, moving) {
+  const ids = targetsFor(platform);
+  return (moving && ids.find((id) => TARGETS[id].animated)) || ids.find((id) => !TARGETS[id].animated) || ids[0];
+}
 
 export const targetsFor = (platform) => Object.entries(TARGETS).filter(([, t]) => t.platform === platform).map(([id]) => id);
 
@@ -75,7 +121,7 @@ export function limitFps(frames, min) {
 }
 
 // Discord takes an emoji's name from its file name.
-export const validEmojiName = (name) => /^\w{2,32}$/.test(name);
+export const validEmojiName = (name) => NAME_RULES.discord.test(name);
 
 export const formatBytes = (n) => (n >= MB ? `${(n / MB).toFixed(2)} MB` : n >= KB ? `${(n / KB).toFixed(1)} KB` : `${n} bytes`);
 
@@ -236,9 +282,10 @@ export function checkExport(targetId, mode, files, anim = null) {
   const bad = files.filter((f) => !isFormat(f.bytes, t.format));
   if (bad.length) add('fail', `Not saved as ${fmt}`);
   else add('ok', `${fmt}, ${auto ? 'one file for auto-resize' : files.length > 1 ? `${files.length} sizes (${t.sizes.join(', ')})` : `${t.sizes[0]} × ${t.sizes[0]}`}`);
-  if (t.emojiName && files[0]) {
+  const rule = NAME_RULES[t.nameRule];
+  if (rule && files[0]) {
     const base = files[0].name.replace(/\.[^.]+$/, '');
-    if (!validEmojiName(base)) add('warn', `Discord names the emoji after the file: "${base}" needs 2–32 letters, numbers or underscores`);
+    if (!rule.test(base)) add('warn', `${rule.why}: "${base}" needs ${rule.hint}`);
     else add('ok', `Emoji name: :${base}:`);
   }
   if (t.animated) {
@@ -288,7 +335,9 @@ export function opaqueCorners(img) {
 export function fileNameFor(base, targetId, size, mode) {
   const t = TARGETS[targetId];
   const bad = t.platform === 'discord' ? /[^\w]+/g : /[^\w-]+/g; // Discord emoji names: no dashes
-  const clean = (base || 'emote').replace(bad, '_').replace(/^_+|_+$/g, '') || 'emote';
+  const clean = t.nameRule === 'youtube'
+    ? (base || 'emoji').replace(/[^A-Za-z0-9]+/g, '').slice(0, 10) || 'emoji' // YouTube: letters and numbers only
+    : (base || 'emote').replace(bad, '_').replace(/^_+|_+$/g, '') || 'emote';
   const ext = t.format === 'apng' ? 'png' : t.format;
   return mode === 'auto' && t.auto ? `${clean}.${ext}` : `${clean}${t.suffix(size)}.${ext}`;
 }

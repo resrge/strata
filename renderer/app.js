@@ -8,11 +8,12 @@ import { FreeTransform, TRANSFORM_MODES, WARP_STYLES } from './transform.js';
 import { showMenu, closeMenus, sliderRow } from './contextmenu.js';
 import { trimOff, clipToCanvas, mergeImages, shiftImage, renderAffine, renderTransform, offDrawable } from './offcanvas.js';
 import { encodeGif, encodeGifToFit } from './gif.js';
-import { TARGETS, PLATFORMS, targetsFor, minDelay, limitFps, resizeImage, padSquare, reduceFrames, flashesPerSecond, checkExport, opaqueCorners, fileNameFor, formatBytes, trimRect } from './emotes.js';
+import { TARGETS, PLATFORMS, targetsFor, defaultTarget, minDelay, limitFps, resizeImage, padSquare, reduceFrames, flashesPerSecond, checkExport, opaqueCorners, fileNameFor, formatBytes, trimRect } from './emotes.js';
 import { encodeApng, encodeApngToFit } from './apng.js';
 import { subjectMask, preloadSubjectModel } from './bgremove.js';
 import { TEMPLATES, TEMPLATE_GROUPS, QUICK_SIZES, geoPath, textProps, fxFrom, rgb as rgbHex, drawTemplatePreview } from './templates.js';
 import { DEFAULT_FX } from './effects.js';
+import { PRESETS as MOTIONS, planMotion } from './animate.js';
 import { Rulers, Snapper, drawGrid, drawGuides, drawSmartGuides, boxLines, UNITS, toUnit, fromUnit, formatUnit, pxPerUnit, niceStep } from './guides.js';
 import { FONTS, renderText, textBounds, layerNameFor, TextEditor } from './text.js';
 import { openLayerStyle, hasEffects } from './effects.js';
@@ -171,6 +172,8 @@ async function init() {
   api.onOpenFile?.((file) => openInTab(file));
   launchOpen = api.takeLaunchFile?.().then((f) => f && openInTab(f));
   bindTabs();
+  bindPalette();
+  try { if (localStorage.getItem('strata.onion.v1') === '1') toggleOnion(true); } catch { /* storage off */ }
   bindUpdates();
 
   newDocument(1920, 1080);
@@ -197,6 +200,8 @@ function newDocument(w, h, { background = 'white', name = 'Untitled', filePath =
   cancelInteractions();
   state.anim = anim;
   state.docTarget = null;
+  state.links = [];
+  if (activeDoc) activeDoc.linksChanged = false;
   engine.newDocument(w, h);
   state.paths = structuredClone(paths);
   state.guides = guides.map((g) => ({ o: g.o === 'h' ? 'h' : 'v', p: Number(g.p) || 0 }));
@@ -312,6 +317,7 @@ async function openBytes(file) {
           return header.layers.map(make);
         },
       });
+      state.links = Array.isArray(header.links) ? header.links.filter((l) => l && typeof l.id === 'string' && LINK_TARGETS[l.target]) : [];
       if (header.anim?.frames?.length) {
         state.anim = animFromSave(header.anim);
         applyFrame(state.anim.current);
@@ -510,7 +516,7 @@ async function saveDocument(saveAs = false) {
   try {
     flash('Saving…');
     syncFrameFromLayers();
-    bytes = await encodeProject(engine, state.layers, { paths: state.paths, guides: state.guides, ppi: state.ppi, anim: animForSave() });
+    bytes = await encodeProject(engine, state.layers, { paths: state.paths, guides: state.guides, ppi: state.ppi, anim: animForSave(), links: state.links });
   } catch (err) {
     flash(`Couldn't save: ${err.message}`);
     return false;
@@ -526,8 +532,11 @@ async function saveDocument(saveAs = false) {
   state.docName = baseName(res.name);
   savedEntry = history.entries[history.index - 1] ?? null;
   updateDirty();
+  activeDoc.linksChanged = false;
+  updateDirty();
   recoveryForget(activeDoc);
   rememberThumb();
+  if (state.links?.length) updateLinks({ reason: 'save' });
   flash(`Saved ${res.name} (${(bytes.length / 1048576).toFixed(1)} MB)`);
   return true;
 }
@@ -555,7 +564,7 @@ async function exportPng() {
 async function documentBytes(format, quality = 90) {
   viewport.upload(engine.compositeAll());
   if (format === 'psd') return exportPsd(engine, state.layers);
-  if (format === 'strata') { syncFrameFromLayers(); return encodeProject(engine, state.layers, { paths: state.paths, guides: state.guides, ppi: state.ppi, anim: animForSave() }); }
+  if (format === 'strata') { syncFrameFromLayers(); return encodeProject(engine, state.layers, { paths: state.paths, guides: state.guides, ppi: state.ppi, anim: animForSave(), links: state.links }); }
   let canvas = viewport.docCanvas;
   if (format === 'jpeg') { // JPEG has no transparency: put it on white
     canvas = document.createElement('canvas');
@@ -570,7 +579,7 @@ async function documentBytes(format, quality = 90) {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-const isDirty = () => (history.entries[history.index - 1] ?? null) !== savedEntry;
+const isDirty = () => (history.entries[history.index - 1] ?? null) !== savedEntry || !!activeDoc?.linksChanged;
 
 // Resolves true when it's OK to throw the current document away.
 async function confirmDiscard() {
@@ -602,14 +611,14 @@ function updateTitle() {
 const escapeHtml = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 const DOC_KEYS = ['docName', 'guides', 'ppi', 'filePath', 'firstLabel', 'layers', 'active', 'paths', 'activePath',
-  'cloneSource', 'cloneOffset', 'layerCounter', 'maskEdit', 'viewMask', 'anim', 'docTarget'];
+  'cloneSource', 'cloneOffset', 'layerCounter', 'maskEdit', 'viewMask', 'anim', 'docTarget', 'links'];
 const docs = [];        // [{ id, engine, history, savedEntry, state, view, pathIdSeq, groupCounter, recovery }]
 let activeDoc = null;
 let docSeq = 0;
 let tabBusy = false;
 
-const newHistory = () => new History(() => { renderHistory(); updateDirty(); if (animOn() && timelineOpen) scheduleThumbs(); recoveryTouched(); });
-const docDirty = (d) => d === activeDoc ? isDirty() : (d.history.entries[d.history.index - 1] ?? null) !== d.savedEntry;
+const newHistory = () => new History(() => { renderHistory(); updateDirty(); if (animOn() && timelineOpen) scheduleThumbs(); recoveryTouched(); onion.version++; if (onion.on) scheduleOnion(); linkTouched(); });
+const docDirty = (d) => d === activeDoc ? isDirty() : (d.history.entries[d.history.index - 1] ?? null) !== d.savedEntry || !!d.linksChanged;
 const docName = (d) => d === activeDoc ? state.docName : d.state.docName;
 const docFile = (d) => d === activeDoc ? state.filePath : d.state.filePath;
 const anyDirty = () => docs.some(docDirty);
@@ -654,6 +663,8 @@ function showDoc(d, view = d.view) {
   fxRendered.clear();
   frameThumbs.length = 0;
   lastSelVersion = -1;
+  viewport.onion = null;
+  onion.key = '';
   syncEngineLayers();
   viewport.attachDocument(view);
   renderLayers();
@@ -679,14 +690,20 @@ function switchDoc(i) {
 async function newTab() {
   tabBusy = true;
   try {
+    // Start the new engine (and give it a document) before touching the current tab: nothing on
+    // screen may draw from an engine that has no document yet.
+    const e = await loadEngine();
+    e.newDocument(1, 1);
     parkDoc();
     const d = { id: ++docSeq };
     docs.splice(docs.indexOf(activeDoc) + 1, 0, d);
-    const e = await loadEngine();
     d.engine = e;
     d.history = newHistory();
     d.savedEntry = null;
-    d.state = { ...activeDoc.state, cloneSource: null, cloneOffset: null, anim: null, docTarget: null };
+    d.state = {
+      ...activeDoc.state, layers: [], active: null, paths: [], activePath: null, guides: [], cloneSource: null, cloneOffset: null,
+      anim: null, docTarget: null, links: [], maskEdit: false, viewMask: false,
+    };
     d.pathIdSeq = 1;
     d.groupCounter = 0;
     wireDoc(d);
@@ -709,7 +726,12 @@ async function openInTab(file) {
   if (open) { switchDoc(open); return true; }
   const before = activeDoc, reuse = isPristine(activeDoc);
   const d = await targetTab();
-  const ok = await openBytes(file);
+  let ok = false;
+  try {
+    ok = await openBytes(file);
+  } catch (err) {
+    flash(`Couldn't open ${file.name}: ${err.message}`);
+  }
   if (!ok && !reuse) await closeDoc(d, { force: true, back: before });
   if (!ok && reuse) d.pristine = true;
   if (ok) { hideHome(); if (file.path) setTimeout(rememberThumb, 300); }
@@ -834,6 +856,261 @@ async function duplicateDocument() {
 }
 
 /* ---------------------------------------------------------------- */
+/* Command search (Ctrl+K) and keyboard shortcuts (Ctrl+/)           */
+/* ---------------------------------------------------------------- */
+
+const prettyAccel = (a) => (a ? a.replace(/CmdOrCtrl|CommandOrControl/g, 'Ctrl').replace(/\+/g, ' + ').replace(/Plus/g, '+') : '');
+
+// Everything searchable: menu commands (from the app menu), tools, motions and templates.
+async function commandEntries() {
+  const menu = (await api.menuCommands?.()) ?? [];
+  const out = menu.filter((m) => m.enabled !== false && !['command-search', 'close-request'].includes(m.id)).map((m) => ({
+    kind: 'menu', label: m.label.replace(/…$/, ''), where: m.path.join(' › '), accel: prettyAccel(m.accel), run: () => runCommand(m.id),
+  }));
+  for (const [id, t] of Object.entries(TOOLS)) {
+    out.push({ kind: 'tool', label: `${t.name} tool`, where: 'Tools', accel: TOOL_KEYS[id] ?? '', run: () => { hideHome(); selectTool(id); } });
+  }
+  for (const [id, m] of Object.entries(MOTIONS)) out.push({ kind: 'motion', label: `Animate: ${m.name}`, where: 'Layer › Animate', accel: '', run: () => animateLayerDialog(id) });
+  for (const t of TEMPLATES) out.push({ kind: 'template', label: `New from Template: ${t.name}`, where: `Home · ${t.w} × ${t.h}`, accel: '', run: () => newFromTemplate(t.id) });
+  return out;
+}
+
+// Simple ranking: every word must appear; earlier and word-start matches in the label win.
+function rankCommands(list, q) {
+  const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return list.slice(0, 60);
+  const scored = [];
+  for (const e of list) {
+    const label = e.label.toLowerCase(), hay = `${label} ${e.where.toLowerCase()}`;
+    let score = 0, ok = true;
+    for (const w of words) {
+      const i = hay.indexOf(w);
+      if (i < 0) { ok = false; break; }
+      score += i < label.length ? (i === 0 ? 0 : /\W/.test(label[i - 1]) ? 2 : 5) : 10;
+    }
+    if (ok) scored.push([score + label.length / 100, e]);
+  }
+  return scored.sort((a, b) => a[0] - b[0]).slice(0, 60).map((x) => x[1]);
+}
+
+const palette = { entries: [], shown: [], sel: 0 };
+
+async function openPalette() {
+  const dlg = $('#palette');
+  if (dlg.open) return;
+  palette.entries = await commandEntries();
+  $('#palette-input').value = '';
+  renderPalette();
+  dlg.showModal();
+  $('#palette-input').focus();
+}
+
+function renderPalette() {
+  palette.shown = rankCommands(palette.entries, $('#palette-input').value);
+  palette.sel = Math.min(palette.sel, Math.max(0, palette.shown.length - 1));
+  $('#palette-list').innerHTML = palette.shown.length
+    ? palette.shown.map((e, i) => `<li role="option" data-i="${i}" class="${i === palette.sel ? 'sel' : ''}"><span class="pl-label">${escapeHtml(e.label)}</span>
+        <span class="pl-where">${escapeHtml(e.where)}</span>${e.accel ? `<kbd>${escapeHtml(e.accel)}</kbd>` : ''}</li>`).join('')
+    : '<li class="pl-none">No matching commands</li>';
+  $('#palette-list').querySelector('.sel')?.scrollIntoView({ block: 'nearest' });
+}
+
+function runPalette(i = palette.sel) {
+  const e = palette.shown[i];
+  if (!e) return;
+  $('#palette').close();
+  setTimeout(() => e.run(), 0); // after the dialog has closed (commands check for open dialogs)
+}
+
+async function openShortcuts() {
+  const dlg = $('#shortcuts');
+  if (dlg.open) return;
+  const menu = (await api.menuCommands?.()) ?? [];
+  const groups = new Map();
+  groups.set('Tools', Object.entries(TOOLS).map(([id, t]) => [t.name, TOOL_KEYS[id] ?? '']).filter((x) => x[1])
+    .concat([['Switch grouped tools', 'Shift + tool key'], ['Pan', 'Space + drag'], ['Brush size', '[ and ]'], ['Swap colors', 'X'], ['Default colors', 'D']]));
+  for (const m of menu) {
+    if (!m.accel) continue;
+    const g = m.path[0] ?? 'Other';
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push([[...m.path.slice(1), m.label.replace(/…$/, '')].join(' › '), prettyAccel(m.accel)]);
+  }
+  groups.set('Timeline and tabs', [['Play / stop (timeline focused)', 'Space'], ['Next / previous document', 'Ctrl + Tab / Ctrl + Shift + Tab'], ['Close a tab', 'Middle-click the tab']]);
+  $('#shortcuts-body').innerHTML = [...groups].map(([g, rows]) => `<section><h4>${escapeHtml(g)}</h4><dl>${rows.map(([a, k]) =>
+    `<div><dt>${escapeHtml(a)}</dt><dd><kbd>${escapeHtml(k)}</kbd></dd></div>`).join('')}</dl></section>`).join('');
+  $('#shortcuts-filter').value = '';
+  dlg.showModal();
+  $('#shortcuts-filter').focus();
+}
+
+function bindPalette() {
+  const input = $('#palette-input');
+  input.addEventListener('input', () => { palette.sel = 0; renderPalette(); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); palette.sel = Math.min(palette.shown.length - 1, palette.sel + 1); renderPalette(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); palette.sel = Math.max(0, palette.sel - 1); renderPalette(); }
+    else if (e.key === 'Enter') { e.preventDefault(); runPalette(); }
+  });
+  $('#palette-list').addEventListener('mousemove', (e) => {
+    const li = e.target.closest('[data-i]');
+    if (li && Number(li.dataset.i) !== palette.sel) { palette.sel = Number(li.dataset.i); renderPalette(); }
+  });
+  $('#palette-list').addEventListener('click', (e) => { const li = e.target.closest('[data-i]'); if (li) runPalette(Number(li.dataset.i)); });
+  $('#palette').addEventListener('click', (e) => {
+    if (e.target === $('#palette')) $('#palette').close(); // click outside
+    if (e.target.closest('[data-palette-shortcuts]')) { $('#palette').close(); openShortcuts(); }
+  });
+  $('#shortcuts').addEventListener('click', (e) => { if (e.target === $('#shortcuts') || e.target.closest('[data-close-shortcuts]')) $('#shortcuts').close(); });
+  $('#shortcuts-filter').addEventListener('input', (e) => {
+    const q = e.target.value.toLowerCase();
+    $('#shortcuts-body').querySelectorAll('section').forEach((sec) => {
+      let any = false;
+      sec.querySelectorAll('dl > div').forEach((row) => { const hit = !q || row.textContent.toLowerCase().includes(q); row.hidden = !hit; any ||= hit; });
+      sec.hidden = !any;
+    });
+  });
+}
+
+/* ---------------------------------------------------------------- */
+/* Strata Link: Send to Metrr Studio / Cutline                       */
+/* ---------------------------------------------------------------- */
+
+// A linked graphic is a PNG (or an animated PNG for animations) plus a small JSON manifest in a
+// shared folder that Metrr Studio and Cutline watch (%APPDATA%\resrge-link). Strata rewrites the
+// file when you save — or a moment after each change, in "live" mode — and the other app reloads
+// it. The links live in the .strata file, so reopening the document keeps them updating.
+
+const LINK_TARGETS = { metrr: 'Metrr Studio', cutline: 'Cutline' };
+const linkState = { timer: 0, busy: false, again: false };
+
+function linkTouched() {
+  if (!state.links?.some((l) => l.mode === 'live')) return;
+  clearTimeout(linkState.timer);
+  linkState.timer = setTimeout(() => updateLinks({ reason: 'live', only: 'live' }), 1200);
+}
+
+// The picture a link carries: the document as it looks (every frame for an animation).
+async function linkPayload() {
+  if (animOn() && state.anim.frames.length > 1) {
+    const frames = renderFrames();
+    const bytes = await encodeApng(frames, engine.width, engine.height, { loop: 0 });
+    return { bytes, animated: true, frames: frames.length, durationMs: frames.reduce((t, f) => t + f.delay, 0) };
+  }
+  viewport.flush();
+  const bytes = await pngBytes({ data: engine.outputPixels().slice(), w: engine.width, h: engine.height });
+  return { bytes, animated: false, frames: 1, durationMs: 0 };
+}
+
+async function writeLink(link, payload) {
+  link.rev = (link.rev ?? 0) + 1;
+  const manifest = {
+    version: 1, id: link.id, name: link.name, source: 'strata', target: link.target,
+    width: engine.width, height: engine.height, animated: payload.animated, frames: payload.frames, durationMs: payload.durationMs, loop: true,
+    strataFile: state.filePath ?? null, rev: link.rev, updated: new Date().toISOString(),
+  };
+  return api.linkWrite(link.id, manifest, payload.bytes);
+}
+
+async function updateLinks({ only = null, reason = 'manual' } = {}) {
+  if (!api.linkWrite) return;
+  const links = (state.links ?? []).filter((l) => !only || l.mode === only);
+  if (!links.length) return;
+  if (linkState.busy) { linkState.again = true; return; }
+  if (drag || tf || textEdit) { linkTouched(); return; } // mid-edit: try again in a moment
+  linkState.busy = true;
+  const e = engine;
+  try {
+    const payload = await linkPayload();
+    if (engine !== e) return; // switched tabs while rendering
+    for (const l of links) await writeLink(l, payload);
+    if (reason === 'manual') flash(`Updated ${links.length} linked graphic${links.length === 1 ? '' : 's'}`);
+  } catch (err) {
+    flash(`Couldn't update the linked graphic: ${err.message}`);
+  } finally {
+    linkState.busy = false;
+    if (linkState.again) { linkState.again = false; linkTouched(); }
+  }
+}
+
+async function sendToApp(target) {
+  cancelInteractions();
+  stopPlayback(false);
+  if (!api.linkWrite) return flash('Sending to other apps works in the Strata desktop app');
+  const app = LINK_TARGETS[target];
+  const existing = (state.links ?? []).find((l) => l.target === target);
+  const v = await askForm({
+    title: `Send to ${app}`,
+    values: { name: existing?.name ?? state.docName, mode: existing?.mode ?? 'save' },
+    build: (box, values) => {
+      const moving = animOn() && state.anim.frames.length > 1;
+      box.innerHTML = `<div class="form-grid">
+          <span>Name in ${app}</span><input type="text" data-k="name" maxlength="80">
+          <span>Keep it updated</span><select data-k="mode">
+            <option value="save">When I save in Strata</option>
+            <option value="live">Live — a moment after every change</option>
+            <option value="once">No — send a copy once</option></select>
+        </div>
+        <div class="form-note">${engine.width} × ${engine.height}, ${moving ? `animated (${state.anim.frames.length} frames, sent as an animated PNG)` : 'transparent PNG'}.
+          ${target === 'metrr' ? 'In Metrr Studio it shows up under Sources › Strata graphics: add it to any scene.' : 'In Cutline it shows up in the Media bin under Strata: drag it onto the timeline.'}
+          Edits you make here then appear there by themselves.</div>
+        ${existing ? '<div class="form-note">This document is already linked — sending again updates that link.</div>' : ''}`;
+      bindValues(box, values);
+    },
+  });
+  if (!v) return;
+  const name = (v.name || state.docName).trim().slice(0, 80) || state.docName;
+  let link = existing;
+  if (v.mode === 'once') link = { id: crypto.randomUUID(), target, name, mode: 'once' };
+  else if (link) Object.assign(link, { name, mode: v.mode });
+  else {
+    link = { id: crypto.randomUUID(), target, name, mode: v.mode };
+    state.links = [...(state.links ?? []), link];
+  }
+  try {
+    await writeLink(link, await linkPayload());
+    updateDirty();
+    if (link.mode !== 'once') { activeDoc.linksChanged = true; }
+    flash(link.mode === 'once' ? `Sent a copy of “${name}” to ${app}`
+      : `Sent “${name}” to ${app} — it updates ${link.mode === 'live' ? 'as you edit' : 'every time you save'}${state.filePath ? '' : ' (save this document so the link survives closing it)'}`);
+  } catch (err) {
+    flash(`Couldn't send it: ${err.message}`);
+  }
+}
+
+async function linksDialog() {
+  const links = state.links ?? [];
+  if (!links.length) return flash('This document isn’t linked to anything yet — use File › Send to Metrr Studio or Send to Cutline');
+  await askForm({
+    title: 'Linked Graphics',
+    values: {},
+    build: (box) => {
+      const render = () => {
+        box.innerHTML = `<div class="link-list">${(state.links ?? []).map((l) => `<div class="link-row" data-id="${l.id}">
+            <div><b>${escapeHtml(l.name)}</b><span class="home-card-meta">${LINK_TARGETS[l.target]} · ${l.mode === 'live' ? 'live' : 'updates when you save'}</span></div>
+            <button type="button" data-act="update">Update now</button><button type="button" data-act="mode">${l.mode === 'live' ? 'Only on save' : 'Make live'}</button>
+            <button type="button" data-act="unlink" class="ghost">Stop linking</button></div>`).join('') || '<div class="form-note">No links left.</div>'}</div>
+          <div class="form-note">Stopping a link leaves the last version in the other app; it just won't change any more.
+            <button type="button" data-act="folder" class="ghost">Show the link folder</button></div>`;
+      };
+      box.addEventListener('click', async (e) => {
+        const b = e.target.closest('[data-act]');
+        if (!b) return;
+        const id = b.closest('[data-id]')?.dataset.id, link = state.links.find((l) => l.id === id);
+        if (b.dataset.act === 'folder') return api.linkReveal?.();
+        if (!link) return;
+        if (b.dataset.act === 'update') await writeLink(link, await linkPayload());
+        if (b.dataset.act === 'mode') link.mode = link.mode === 'live' ? 'save' : 'live';
+        if (b.dataset.act === 'unlink') { state.links = state.links.filter((l) => l !== link); await api.linkForget?.(link.id); }
+        activeDoc.linksChanged = true;
+        updateDirty();
+        render();
+      });
+      render();
+    },
+  });
+}
+
+/* ---------------------------------------------------------------- */
 /* Crash recovery                                                    */
 /* ---------------------------------------------------------------- */
 
@@ -865,7 +1142,7 @@ async function recoverySave() {
       const st = active ? state : d.state;
       const e = active ? engine : d.engine;
       const anim = active ? animForSave() : d.animSave ?? null;
-      const bytes = await encodeProject(e, st.layers, { paths: st.paths, guides: st.guides, ppi: st.ppi, anim });
+      const bytes = await encodeProject(e, st.layers, { paths: st.paths, guides: st.guides, ppi: st.ppi, anim, links: st.links });
       if (!docs.includes(d)) continue; // closed while encoding
       await api.recoveryWrite(d.id, { name: st.docName, filePath: st.filePath, width: e.width, height: e.height }, bytes);
     }
@@ -902,7 +1179,7 @@ async function restoreRecovered(item) {
 /* Home screen                                                       */
 /* ---------------------------------------------------------------- */
 
-const HOME_COMMANDS = new Set(['home', 'new', 'open', 'new-from-clipboard', 'close-request', 'check-updates', 'about', 'release-notes']);
+const HOME_COMMANDS = new Set(['home', 'new', 'open', 'new-from-clipboard', 'close-request', 'check-updates', 'about', 'release-notes', 'command-search', 'shortcuts']);
 const HOME_PREF = 'strata.home.v1';
 const homePrefs = (() => { try { return { onStart: true, group: 'stream', ...JSON.parse(localStorage.getItem(HOME_PREF) ?? '{}') }; } catch { return { onStart: true, group: 'stream' }; } })();
 const saveHomePrefs = () => { try { localStorage.setItem(HOME_PREF, JSON.stringify(homePrefs)); } catch { /* storage off */ } };
@@ -1753,6 +2030,7 @@ async function runCommand(cmd) {
   if (cmd.startsWith('path-') && !tf) return pathCommand(cmd);
   if (cmd.startsWith('action-') || cmd === 'batch' || cmd.startsWith('actions-')) return actionCommand(cmd);
   if (cmd.startsWith('tf-')) return transformCommand(cmd);
+  if (cmd.startsWith('animate-')) return animateLayerDialog(cmd.slice(8));
   if (VIEW_COMMAND_SET.has(cmd) || cmd.startsWith('snap-to-')) return viewCommand(cmd);
   if (RECORDABLE.has(cmd) && !tf) record({ cmd });
   if ((cmd === 'fill-fg' || cmd === 'fill-bg') && !editingMask()) record({ fill: [...(cmd === 'fill-fg' ? state.fg : state.bg)] });
@@ -1854,6 +2132,13 @@ async function runCommand(cmd) {
     case 'select-all': return pixelEdit('Select All', () => engine.selectAll());
     case 'select-subject': return selectSubject();
     case 'remove-bg': return removeBackground();
+    case 'animate': return animateLayerDialog();
+    case 'command-search': return openPalette();
+    case 'send-metrr': return sendToApp('metrr');
+    case 'send-cutline': return sendToApp('cutline');
+    case 'links': return linksDialog();
+    case 'shortcuts': return openShortcuts();
+    case 'onion-skin': return toggleOnion();
     case 'refine-edge': return refineEdge();
     case 'deselect': return engine.hasSelection && pixelEdit('Deselect', () => engine.deselect());
     case 'select-inverse': return engine.hasSelection && pixelEdit('Select Inverse', () => engine.invertSelection());
@@ -5757,6 +6042,7 @@ function applyFrame(i, { render = true } = {}) {
     renderLayers();
     renderTimeline({ thumbs: false });
   }
+  if (onion.on) scheduleOnion();
 }
 
 // Composite every frame: [{ data, delay }] (data: RGBA copy at document size).
@@ -5885,6 +6171,7 @@ function togglePlayback() {
   syncFrameFromLayers();
   const a = state.anim;
   animPlay = { i: a.current, timer: 0 };
+  if (viewport.onion) viewport.onion = null;
   const step = () => {
     if (!animPlay) return;
     const f = a.frames[animPlay.i], hidden = new Set(f.hidden);
@@ -5908,12 +6195,14 @@ function stopPlayback(rerender = true) {
   viewport.upload(engine.compositeAll());
   viewport.requestDraw();
   if (rerender) renderTimeline({ thumbs: false });
+  if (onion.on) { onion.key = ''; scheduleOnion(); }
 }
 
 // ---- panel ----
 
 function showTimeline(open = !timelineOpen) {
   timelineOpen = open;
+  if (onion.on) scheduleOnion();
   $('#timeline').hidden = !open;
   document.body.classList.toggle('timeline-open', open);
   if (api.setMenuChecks) api.setMenuChecks({ 'view-timeline': open });
@@ -6054,6 +6343,12 @@ function bindTimeline() {
     if (cmd === 'next') return applyFrame((state.anim.current + 1) % state.anim.frames.length);
     if (cmd === 'last') return applyFrame(state.anim.frames.length - 1);
     if (cmd === 'twitch') return runCommand('export-twitch');
+    if (cmd === 'onion') return toggleOnion();
+    if (cmd === 'animate') {
+      const r = b.getBoundingClientRect();
+      return showMenu(r.left, r.bottom + 2, [...Object.entries(MOTIONS).map(([id, m]) => ({ label: m.name, run: () => animateLayerDialog(id) })),
+        { sep: true }, { label: 'Custom Motion…', run: () => animateLayerDialog('custom') }]);
+    }
     if (cmd === 'more') {
       const r = b.getBoundingClientRect();
       return showMenu(r.left, r.bottom + 2, animOn() ? frameMenu() : [{ label: 'Create Frame Animation', run: () => frameCommand('create') }, { label: 'Make Frames From Layers', run: () => frameCommand('from-layers') }]);
@@ -6064,6 +6359,238 @@ function bindTimeline() {
     if (e.target.closest('select, input')) return;
     if (e.key === ' ') { e.preventDefault(); togglePlayback(); }
   });
+}
+
+/* ---- Layer › Animate: emote motions and custom start → end motion ---- */
+
+const animPrefs = { motion: 'bounce', strength: 1, frames: 0, delay: 0, keepInside: 1,
+  custom: { from: { dx: 0, dy: 0, scale: 100, rot: 0, op: 100 }, to: { dx: 0, dy: -40, scale: 100, rot: 0, op: 100 }, easing: 'inout', pingpong: 1 } };
+
+// The layer's visible artwork (its mask applied) and the box around it: what Animate moves.
+function layerArt(src) {
+  const raw = engine.layerBounds(src.id);
+  if (!raw) return null;
+  const masked = !!(src.mask?.has && src.mask.on);
+  const px = engine.readRect(src.id, raw.x, raw.y, raw.w, raw.h);
+  if (!masked) return { box: raw, px };
+  const plane = engine.readMaskPlane(src.id), W = engine.width; // layer mask: 255 shows, 0 hides
+  for (let y = 0; y < raw.h; y++) for (let x = 0; x < raw.w; x++) {
+    const i = (y * raw.w + x) * 4 + 3, X = raw.x + x, Y = raw.y + y;
+    const m = X >= 0 && Y >= 0 && X < W && Y < engine.height ? plane[Y * W + X] : src.mask.fill ?? 0;
+    px[i] = (px[i] * m + 127) / 255;
+  }
+  let x0 = raw.w, y0 = raw.h, x1 = -1, y1 = -1;
+  for (let y = 0; y < raw.h; y++) for (let x = 0; x < raw.w; x++) {
+    if (px[(y * raw.w + x) * 4 + 3] > 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  }
+  if (x1 < 0) return null;
+  const box = { x: raw.x + x0, y: raw.y + y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+  const out = new Uint8ClampedArray(box.w * box.h * 4);
+  for (let y = 0; y < box.h; y++) out.set(px.subarray(((y0 + y) * raw.w + x0) * 4, ((y0 + y) * raw.w + x1 + 1) * 4), y * box.w * 4);
+  return { box, px: out, masked };
+}
+
+async function animateLayerDialog(preset) {
+  cancelInteractions();
+  stopPlayback(false);
+  const src = activeLayer();
+  if (!src || !isPixels(src)) return flash('Pick a layer with something on it to animate (text and shapes work too)');
+  const art = layerArt(src);
+  if (!art) return flash('That layer is empty');
+  const b = art.box;
+  const W = engine.width, H = engine.height;
+  // a picture of the layer for the live preview
+  const px = art.px;
+  const bmp = new OffscreenCanvas(b.w, b.h);
+  bmp.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(px), b.w, b.h), 0, 0);
+  viewport.flush();
+  const under = document.createElement('canvas'); // everything else, as it looks now (hidden source)
+  under.width = W; under.height = H;
+  engine.setVisible(src.id, false);
+  engine.compositeAll();
+  under.getContext('2d').putImageData(new ImageData(engine.outputPixels().slice(), W, H), 0, 0);
+  syncEngineLayers();
+  viewport.upload(engine.compositeAll());
+  let timer = 0;
+  const values = { ...animPrefs, motion: preset ?? animPrefs.motion, custom: structuredClone(animPrefs.custom) };
+  const opts = () => ({
+    frames: values.frames || undefined, delay: values.delay || undefined, strength: Number(values.strength),
+    keepInside: !!values.keepInside, custom: values.custom,
+  });
+  const v = await askForm({
+    title: `Animate “${src.name}”`,
+    values,
+    build: (box) => {
+      const motionButtons = [...Object.entries(MOTIONS), ['custom', { name: 'Custom…' }]]
+        .map(([id, m]) => `<button type="button" data-motion="${id}" class="${values.motion === id ? 'on' : ''}">${m.name}</button>`).join('');
+      const pair = (k, label, unit, min, max) => `<span>${label}</span>
+        <span><input type="number" data-c="from.${k}" min="${min}" max="${max}"> → <input type="number" data-c="to.${k}" min="${min}" max="${max}"> ${unit}</span>`;
+      box.innerHTML = `<div class="anim-dlg">
+        <div class="anim-motions">${motionButtons}</div>
+        <canvas class="anim-preview" width="240" height="240"></canvas>
+        <div class="form-grid anim-opts">
+          <span data-hide="custom">Strength</span><span data-hide="custom"><input type="range" data-k="strength" min="0.25" max="2" step="0.05"></span>
+          <span>Frames</span><span><input type="number" data-k="frames" min="0" max="60" placeholder="auto"> <small>(0 = the motion's own)</small></span>
+          <span>Frame time</span><span><input type="number" data-k="delay" min="0" max="2000" step="10" placeholder="auto"> ms</span>
+          <span></span><label><input type="checkbox" data-k="keepInside"> Keep inside the canvas (shrinks the motion if it would go off the edge)</label>
+        </div>
+        <div class="form-grid anim-custom" data-show="custom">
+          ${pair('dx', 'Move across', 'px', -4000, 4000)}${pair('dy', 'Move down', 'px', -4000, 4000)}
+          ${pair('scale', 'Size', '%', 1, 1000)}${pair('rot', 'Angle', '°', -3600, 3600)}${pair('op', 'Opacity', '%', 0, 100)}
+          <span>Easing</span><span><select data-c="easing"><option value="linear">Linear</option><option value="inout">Ease in and out</option>
+            <option value="out">Ease out</option><option value="in">Ease in</option><option value="back">Overshoot</option><option value="bounce">Bounce</option></select></span>
+          <span></span><label><input type="checkbox" data-c="pingpong"> Play back to the start (ping-pong)</label>
+        </div>
+        <div class="form-note" data-info></div>
+        <div class="form-note">Makes one layer per frame from “${escapeHtml(src.name)}” and replaces the current frames. The original layer stays, hidden. Undo removes it all.</div>
+      </div>`;
+      const cv = box.querySelector('.anim-preview'), ctx = cv.getContext('2d');
+      let plan = [], k = 0;
+      const show = () => {
+        box.querySelectorAll('[data-show]').forEach((el) => { el.hidden = values.motion !== el.dataset.show; });
+        box.querySelectorAll('[data-hide]').forEach((el) => { el.hidden = values.motion === el.dataset.hide; });
+        box.querySelectorAll('[data-motion]').forEach((el) => el.classList.toggle('on', el.dataset.motion === values.motion));
+        try { plan = planMotion(values.motion, opts(), b, W, H); } catch { plan = []; }
+        const total = plan.reduce((t, f) => t + f.delay, 0);
+        box.querySelector('[data-info]').textContent = plan.length ? `${plan.length} frames · ${(total / 1000).toFixed(2)} s loop` : '';
+        k = 0;
+      };
+      const draw = () => {
+        if (!cv.isConnected) return;
+        const f = plan[k % Math.max(1, plan.length)];
+        const z = Math.min(cv.width / W, cv.height / H), ox = (cv.width - W * z) / 2, oy = (cv.height - H * z) / 2;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.fillStyle = '#2b2b30'; ctx.fillRect(0, 0, cv.width, cv.height);
+        ctx.fillStyle = viewport.checker; ctx.fillRect(ox, oy, W * z, H * z);
+        ctx.drawImage(under, ox, oy, W * z, H * z);
+        if (f) {
+          const m = f.map;
+          ctx.save();
+          ctx.beginPath(); ctx.rect(ox, oy, W * z, H * z); ctx.clip();
+          ctx.setTransform(z * m[0], z * m[3], z * m[1], z * m[4], ox + z * m[2], oy + z * m[5]);
+          ctx.globalAlpha = f.op * src.opacity;
+          ctx.drawImage(bmp, b.x, b.y);
+          ctx.restore();
+        }
+        k++;
+        timer = setTimeout(draw, f ? f.delay : 100);
+      };
+      // fields
+      bindValues(box, values, show);
+      box.querySelectorAll('[data-c]').forEach((i) => {
+        const path = i.dataset.c.split('.');
+        const get = () => path.reduce((o, p) => o[p], values.custom);
+        const set = (val) => { let o = values.custom; for (const p of path.slice(0, -1)) o = o[p]; o[path.at(-1)] = val; };
+        if (i.type === 'checkbox') i.checked = !!get(); else i.value = get();
+        i.addEventListener(i.tagName === 'SELECT' || i.type === 'checkbox' ? 'change' : 'input', () => {
+          set(i.type === 'checkbox' ? (i.checked ? 1 : 0) : i.tagName === 'SELECT' ? i.value : Number(i.value) || 0);
+          show();
+        });
+      });
+      box.querySelector('.anim-motions').addEventListener('click', (e) => {
+        const m = e.target.closest('[data-motion]');
+        if (!m) return;
+        values.motion = m.dataset.motion;
+        show();
+      });
+      show();
+      draw();
+    },
+  });
+  clearTimeout(timer);
+  if (!v) return;
+  Object.assign(animPrefs, { motion: v.motion, strength: v.strength, frames: v.frames, delay: v.delay, keepInside: v.keepInside, custom: v.custom });
+  makeMotionFrames(src, v.motion, opts());
+}
+
+function makeMotionFrames(src, motion, opts) {
+  const art = layerArt(src);
+  if (!art) return flash('That layer is empty');
+  const b = art.box;
+  const W = engine.width, H = engine.height;
+  // with a layer mask, move a masked copy (so what's hidden stays hidden)
+  let from = src.id;
+  if (art.masked) {
+    from = engine.createLayer();
+    engine.writePixels(from, b.x, b.y, b.w, b.h, art.px);
+  }
+  const plan = planMotion(motion, opts, b, W, H);
+  const label = motion === 'custom' ? 'Motion' : MOTIONS[motion].name;
+  syncFrameFromLayers();
+  const keepHidden = allLayers().filter((l) => !l.visible).map((l) => l.id); // what's hidden now stays hidden
+  compoundEdit(`Animate: ${label}`, () => {
+    const nodes = [];
+    const loc = locate(src.id);
+    plan.forEach((f, i) => {
+      const id = engine.createLayer();
+      if (f.inverse && f.box.x1 > f.box.x0 && f.box.y1 > f.box.y0) {
+        engine.transformLayer(from, id, f.inverse, b, f.box, { supersample: 2 });
+      }
+      nodes.push(pixelNode(id, `${src.name} · ${label} ${i + 1}`, { opacity: src.opacity * f.op, blend: src.blend, fx: src.fx ? structuredClone(src.fx) : null }));
+    });
+    loc.list.splice(loc.index + 1, 0, ...nodes);
+    const ids = nodes.map((n) => n.id);
+    state.anim = {
+      frames: nodes.map((n, i) => ({ delay: plan[i].delay, hidden: [...keepHidden, src.id, ...ids.filter((x) => x !== n.id)] })),
+      current: 0,
+    };
+    const hidden = new Set(state.anim.frames[0].hidden);
+    for (const l of allLayers()) l.visible = !hidden.has(l.id);
+    state.active = nodes[0].id;
+  });
+  if (from !== src.id) engine.destroyLayer(from);
+  showTimeline(true);
+  renderTimeline();
+  flash(`${label}: ${plan.length} frames — press Space on the timeline to play, then File › Export for Stream`);
+}
+
+// Onion skin: the frames before and after, faintly, while drawing an animation.
+const onion = { on: false, prev: 1, next: 1, key: '', timer: 0, version: 0 };
+
+function scheduleOnion() {
+  clearTimeout(onion.timer);
+  onion.timer = setTimeout(updateOnion, 80);
+}
+
+function updateOnion() {
+  if (!onion.on || !animOn() || !timelineOpen || animPlay || drag) {
+    if (viewport.onion) { viewport.onion = null; viewport.requestDraw(); }
+    return;
+  }
+  const a = state.anim, W = engine.width, H = engine.height;
+  syncFrameFromLayers();
+  const want = [];
+  for (let i = 1; i <= onion.prev; i++) if (a.current - i >= 0) want.push([a.current - i, 0.3 / i, 'prev']);
+  for (let i = 1; i <= onion.next; i++) if (a.current + i < a.frames.length) want.push([a.current + i, 0.18 / i, 'next']);
+  const key = `${onion.version}:${a.current}:${a.frames.length}:${W}x${H}:${want.map((w) => w[0]).join(',')}`;
+  if (key === onion.key && viewport.onion) return;
+  onion.key = key;
+  const out = [];
+  try {
+    for (const [i, alpha, kind] of want) {
+      const hidden = new Set(a.frames[i].hidden);
+      for (const l of allLayers()) engine.setVisible(l.id, !hidden.has(l.id));
+      engine.compositeAll();
+      const c = document.createElement('canvas');
+      c.width = W; c.height = H;
+      c.getContext('2d').putImageData(new ImageData(engine.outputPixels().slice(), W, H), 0, 0);
+      out.push({ canvas: c, alpha, kind });
+    }
+  } finally {
+    syncEngineLayers();
+    viewport.upload(engine.compositeAll());
+  }
+  viewport.onion = out.length ? out : null;
+  viewport.requestDraw();
+}
+
+function toggleOnion(on = !onion.on) {
+  onion.on = on;
+  onion.key = '';
+  $('#tl-onion')?.classList.toggle('on', on);
+  if (api.setMenuChecks) api.setMenuChecks({ 'onion-skin': on });
+  try { localStorage.setItem('strata.onion.v1', on ? '1' : '0'); } catch { /* storage off */ }
+  if (on) updateOnion(); else { viewport.onion = null; viewport.requestDraw(); }
 }
 
 // Open an animated GIF / WebP / APNG as one layer per frame. Returns false for still images.
@@ -6300,7 +6827,9 @@ async function refreshTwitch() {
       ? `<div class="tw-chat sticker discord-${cls}"><span class="who">viewer123</span>${shown(imgs[0], 160)}</div>`
       : t.platform === 'discord'
         ? `<div class="tw-chat discord-${cls}"><span><span class="who">viewer123</span> let's go ${shown(imgs[0], 22)} that was amazing ${shown(imgs[0], 22)}</span> ${shown(imgs[0], 48)}</div>`
-        : `<div class="tw-chat ${cls}"><span><span class="who">viewer123</span>: let's go ${shown(chatImg, 28)} that was amazing ${shown(chatImg, 28)}</span></div>`;
+        : t.platform === 'youtube'
+          ? `<div class="tw-chat yt-${cls}"><span><span class="who">viewer123</span> let's go ${shown(imgs[0], 24)} that was amazing ${shown(imgs[0], 24)}</span></div>`
+          : `<div class="tw-chat ${cls}"><span><span class="who">viewer123</span>: let's go ${shown(chatImg, 28)} that was amazing ${shown(chatImg, 28)}</span></div>`;
   $('#tw-previews').innerHTML = line('dark') + line('light') +
     `<div class="tw-sizes">${imgs.map((f) => `<figure><span class="chk">${shown(f, Math.min(f.size, 112))}</span><figcaption>${f.w} px · ${formatBytes(f.bytes.length)}${f.note ? ` · ${f.note}` : ''}</figcaption></figure>`).join('')}</div>`;
   $('#tw-checks').innerHTML = tw.checks.map((c) => `<li class="${c.level}"></li>`).join('');
@@ -6319,7 +6848,7 @@ async function exportTwitch() {
   const moving = animOn() && state.anim.frames.length > 1;
   const platform = TARGETS[state.docTarget]?.platform ?? exportTwitch.platform ?? 'twitch';
   const target = state.docTarget && TARGETS[state.docTarget]?.platform === platform ? state.docTarget
-    : platform === 'discord' ? (moving ? 'dStickerAnim' : 'dEmoji') : (moving ? 'animated' : 'emote');
+    : platform === 'discord' ? (moving ? 'dStickerAnim' : 'dEmoji') : defaultTarget(platform, moving);
   d.querySelector(`input[name="tw-platform"][value="${platform}"]`).checked = true;
   renderTwTargets(platform, target);
   $('#tw-fps').checked = true;
@@ -6368,7 +6897,7 @@ function bindTwitchDialog() {
     if (e.target.name === 'tw-platform') {
       const moving = animOn() && state.anim.frames.length > 1;
       const p = e.target.value;
-      renderTwTargets(p, p === 'discord' ? (moving ? 'dStickerAnim' : 'dEmoji') : (moving ? 'animated' : 'emote'));
+      renderTwTargets(p, p === 'discord' ? (moving ? 'dStickerAnim' : 'dEmoji') : defaultTarget(p, moving));
     }
     if (e.target.matches('input, select')) again();
   });

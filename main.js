@@ -55,7 +55,7 @@ const send = (cmd) => win && win.webContents.send('menu', cmd);
 
 function buildMenu() {
   const isMac = process.platform === 'darwin';
-  const item = (label, accelerator, cmd, extra = {}) => ({ label, accelerator, click: () => send(cmd), ...extra });
+  const item = (label, accelerator, cmd, extra = {}) => ({ label, accelerator, id: cmd, click: () => send(cmd), ...extra });
   // Shortcuts that also mean something inside text fields are handled by the
   // renderer instead, so they're shown in the menu but not registered here.
   const shown = { registerAccelerator: false };
@@ -82,7 +82,11 @@ function buildMenu() {
         item('&Export as PNG…', 'CmdOrCtrl+Alt+Shift+W', 'export'),
         item('Save Animated &GIF…', undefined, 'export-gif'),
         item('Save Animated &PNG (APNG)…', undefined, 'export-apng'),
-        item('Export for &Stream (Twitch, Discord)…', 'CmdOrCtrl+Alt+T', 'export-twitch'),
+        item('Export for &Stream…', 'CmdOrCtrl+Alt+T', 'export-twitch'),
+        { type: 'separator' },
+        item('Send to &Metrr Studio…', undefined, 'send-metrr'),
+        item('Send to C&utline…', undefined, 'send-cutline'),
+        item('Lin&ked Graphics…', undefined, 'links'),
         item('Export as P&SD…', undefined, 'export-psd'),
         { type: 'separator' },
         { label: 'A&utomate', submenu: [
@@ -197,6 +201,21 @@ function buildMenu() {
       submenu: [
         item('&New Layer', 'CmdOrCtrl+Shift+N', 'layer-new'),
         item('Remove &Background', 'CmdOrCtrl+Alt+Shift+K', 'remove-bg'),
+        {
+          label: 'A&nimate',
+          submenu: [
+            item('&Bounce', undefined, 'animate-bounce'),
+            item('&Shake', undefined, 'animate-shake'),
+            item('S&pin', undefined, 'animate-spin'),
+            item('P&ulse', undefined, 'animate-pulse'),
+            item('&Wiggle', undefined, 'animate-wiggle'),
+            item('&Jelly', undefined, 'animate-jelly'),
+            item('&Float', undefined, 'animate-float'),
+            item('Pop &In', undefined, 'animate-pop'),
+            { type: 'separator' },
+            item('&Custom Motion…', undefined, 'animate-custom'),
+          ],
+        },
         {
           label: 'New &Adjustment Layer',
           submenu: [
@@ -338,6 +357,7 @@ function buildMenu() {
         { type: 'separator' },
         check('&Rulers', 'CmdOrCtrl+R', 'view-rulers'),
         check('&Timeline', 'CmdOrCtrl+Alt+K', 'view-timeline'),
+        check('&Onion Skin', undefined, 'onion-skin'),
         {
           label: '&Show',
           submenu: [
@@ -376,6 +396,9 @@ function buildMenu() {
     {
       label: '&Help',
       submenu: [
+        item('&Search Commands…', 'CmdOrCtrl+K', 'command-search'),
+        item('&Keyboard Shortcuts', 'CmdOrCtrl+/', 'shortcuts'),
+        { type: 'separator' },
         item('Check for &Updates…', undefined, 'check-updates'),
         { label: '&Release Notes', click: () => shell.openExternal(`https://github.com/${pkg.updates.owner}/${pkg.updates.repo}/releases`) },
         { type: 'separator' },
@@ -573,6 +596,48 @@ ipcMain.handle('recent:remove', async (_e, file) => {
   saveRecent();
 });
 
+// ---- Strata Link: graphics shared with Metrr Studio and Cutline through %APPDATA%\resrge-link
+// (docs/strata-link.md). Each update is a new picture file, <id>-<rev>.png (or .apng when
+// animated), so the other apps see a new path and reload it; <id>.json, the manifest, names the
+// current one. Files are written to a temp name and renamed into place, picture first, so a
+// watcher never sees half a file. Older pictures are removed a little later. ----
+const linkDir = () => path.join(app.getPath('appData'), 'resrge-link');
+const LINK_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+async function writeAtomic(file, data) {
+  await fs.writeFile(`${file}.tmp`, data);
+  await fs.rename(`${file}.tmp`, file);
+}
+// Keep the current picture and the one before it (an app may still be loading that one).
+async function pruneLinkFiles(id, keep) {
+  try {
+    const re = new RegExp(`^${id}-(\\d+)\\.(png|apng)$`, 'i');
+    const old = (await fs.readdir(linkDir())).map((f) => [f, re.exec(f)]).filter(([, m]) => m && Number(m[1]) < keep - 1);
+    await Promise.all(old.map(([f]) => fs.rm(path.join(linkDir(), f), { force: true })));
+  } catch { /* folder gone */ }
+}
+ipcMain.handle('link:write', async (_e, id, manifest, bytes) => {
+  if (!LINK_ID.test(id) || !manifest || typeof manifest !== 'object') throw new Error('Bad link');
+  if (bytes.length > 200 * 1024 * 1024) throw new Error('That graphic is too big to link');
+  const rev = Math.max(1, Math.floor(Number(manifest.rev) || 1));
+  const file = `${id}-${rev}.${manifest.animated ? 'apng' : 'png'}`;
+  await fs.mkdir(linkDir(), { recursive: true });
+  await writeAtomic(path.join(linkDir(), file), Buffer.from(bytes));
+  await writeAtomic(path.join(linkDir(), `${id}.json`), JSON.stringify({ ...manifest, id, rev, file, linked: true }, null, 2));
+  setTimeout(() => pruneLinkFiles(id, rev), 10000);
+  return true;
+});ipcMain.handle('link:forget', async (_e, id) => {
+  if (!LINK_ID.test(id)) return;
+  const file = path.join(linkDir(), `${id}.json`);
+  try {
+    const m = JSON.parse(await fs.readFile(file, 'utf8'));
+    await writeAtomic(file, JSON.stringify({ ...m, linked: false, updated: new Date().toISOString() }, null, 2));
+  } catch { /* already gone */ }
+});
+ipcMain.handle('link:reveal', async () => {
+  await fs.mkdir(linkDir(), { recursive: true });
+  return shell.openPath(linkDir());
+});
+
 // ---- Crash recovery: the renderer autosaves unsaved documents here; a clean exit deletes them,
 // so whatever is left at startup came from a session that crashed. ----
 const recoveryDir = () => path.join(app.getPath('userData'), 'recovery');
@@ -741,6 +806,22 @@ ipcMain.on('doc:dirty', (_e, isDirty, name) => {
 });
 
 ipcMain.on('win:close-ack', () => { closeAsked = 0; });
+
+// Every menu command with its place in the menus and its shortcut (command search, shortcut sheet).
+ipcMain.handle('menu:commands', () => {
+  const out = [];
+  const walk = (items, trail) => {
+    for (const it of items) {
+      if (it.type === 'separator' || !it.visible) continue;
+      const label = (it.label || '').replace(/&(?!&)/g, '').replace(/&&/g, '&');
+      if (it.submenu) walk(it.submenu.items, [...trail, label]);
+      else if (it.id && !it.role) out.push({ id: it.id, label, path: trail, accel: it.accelerator ?? null, type: it.type, checked: !!it.checked, enabled: it.enabled });
+    }
+  };
+  const menu = Menu.getApplicationMenu();
+  if (menu) walk(menu.items, []);
+  return out;
+});
 
 ipcMain.on('win:close', () => {
   forceClose = true;
