@@ -1,0 +1,59 @@
+{
+  "name": "strata",
+  "productName": "Strata",
+  "version": "0.18.0",
+  "buildStamp": "20261212",
+  "description": "A layered image editor: Electron UI with a C/WebAssembly engine.",
+  "main": "main.js",
+  "private": true,
+  "author": "resrge",
+  "license": "UNLICENSED",
+  "homepage": "https://github.com/resrge/strata",
+  "repository": "github:resrge/strata",
+  "updates": {
+    "owner": "resrge",
+    "repo": "strata",
+    "mirror": ""
+  },
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test \"test/*.test.mjs\"",
+    "build:engine": "sh engine/build.sh",
+    "pack": "electron-builder --win --x64 --dir --publish never && node scripts/set-exe-info.mjs"
+  },
+  "devDependencies": {
+    "electron": "45.2.1",
+    "electron-builder": "^26.18.0",
+    "pe-library": "^2.0.3",
+    "resedit": "^3.1.1"
+  },
+  "build": {
+    "appId": "com.resrge.strata",
+    "productName": "Strata",
+    "copyright": "Copyright © 2026 resrge",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "updater.js",
+      "version.js",
+      "package.json",
+      "renderer/**/*"
+    ],
+    "asar": true,
+    "win": {
+      "target": "dir",
+      "icon": "build/icon.ico",
+      "executableName": "Strata",
+      "signAndEditExecutable": false
+    },
+    "publish": null,
+    "linux": {
+      "target": "dir",
+      "icon": "build/icon.png"
+    }
+  }
+}

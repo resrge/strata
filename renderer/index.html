@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self'">
+  <title>Strata</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header id="options">
+    <div class="brand">Strata</div>
+    <button id="gallery-btn" class="gallery-btn" title="Looks, effects and one-click fixes (Ctrl+Shift+F)">
+      <svg viewBox="0 0 24 24"><path d="M11 2l1.9 4.6L17.5 8.5l-4.6 1.9L11 15l-1.9-4.6L4.5 8.5l4.6-1.9zm7 10l.95 2.3 2.3.95-2.3.95L18 18.5l-.95-2.3-2.3-.95 2.3-.95zM6 15l.7 1.6 1.6.7-1.6.7L6 19.6l-.7-1.6-1.6-.7 1.6-.7z"/></svg>
+      <span>Looks &amp; Effects</span>
+    </button>
+    <div id="tool-options"></div>
+    <button id="update-btn" class="update-btn" hidden></button>
+  </header>
+
+  <section id="home" hidden aria-label="Home">
+    <aside class="home-side">
+      <div class="home-hello">Welcome to <b>Strata</b></div>
+      <button data-home="new" class="home-primary">New…</button>
+      <button data-home="open">Open…</button>
+      <button data-home="clipboard">New from Clipboard</button>
+      <h4>Quick sizes</h4>
+      <div id="home-sizes" class="home-sizes"></div>
+      <label class="home-startup"><input type="checkbox" id="home-on-start"> Show Home when Strata starts</label>
+      <div class="home-tip">Tip: drop images on the tab bar to open them, or on the canvas to add them as layers. Ctrl+Tab switches documents.</div>
+    </aside>
+    <div class="home-main">
+      <div id="home-recovered" class="home-recovered" hidden></div>
+      <div id="home-recent-wrap" hidden>
+        <div class="home-head"><h2>Recent</h2><button data-home="clear-recent" class="ghost">Clear</button></div>
+        <div id="home-recent" class="home-grid"></div>
+      </div>
+      <div class="home-head"><h2>Start from a template</h2></div>
+      <div id="home-groups" class="home-groups"></div>
+      <div id="home-templates" class="home-grid"></div>
+    </div>
+    <button class="home-close" data-home="close" title="Go to the editor (Esc)" aria-label="Close Home">×</button>
+  </section>
+
+  <main id="workspace">
+    <nav id="toolbar" aria-label="Tools">
+      <div id="tools"></div>
+
+      <div class="swatches" title="Foreground / background color — X swaps, D resets">
+        <button id="swatch-bg" class="swatch" aria-label="Background color"></button>
+        <button id="swatch-fg" class="swatch" aria-label="Foreground color"></button>
+        <button id="swap-colors" class="mini" title="Swap colors (X)">⇄</button>
+        <button id="reset-colors" class="mini reset" title="Default colors (D)"><span></span><span></span></button>
+      </div>
+      <input type="color" id="color-input" tabindex="-1" aria-hidden="true">
+    </nav>
+
+    <section id="viewport">
+      <div id="doc-tabs" role="tablist" aria-label="Open documents"></div>
+      <div id="stage">
+        <div id="ruler-corner" title="Right-click to change units"></div>
+        <canvas id="ruler-top" class="ruler" title="Drag down to make a guide · right-click for units"></canvas>
+        <canvas id="ruler-left" class="ruler" title="Drag right to make a guide · right-click for units"></canvas>
+        <canvas id="view"></canvas>
+        <div id="drop-hint" hidden>Drop an image to place it as a new layer · drop it on the tab bar to open it as a new document</div>
+      </div>
+    </section>
+
+    <section id="timeline" hidden tabindex="-1" aria-label="Timeline">
+      <header class="tl-bar">
+        <span class="tl-title">Timeline</span>
+        <button class="tl-btn" data-tl="first" title="First frame"><svg viewBox="0 0 24 24"><path d="M6 5h2v14H6zm3 7 9-7v14z"/></svg></button>
+        <button class="tl-btn" data-tl="prev" title="Previous frame"><svg viewBox="0 0 24 24"><path d="M15 5 7 12l8 7z"/></svg></button>
+        <button class="tl-btn" id="tl-play" data-tl="play" title="Play"><svg class="i-play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><svg class="i-stop" viewBox="0 0 24 24"><path d="M7 7h10v10H7z"/></svg></button>
+        <button class="tl-btn" data-tl="next" title="Next frame"><svg viewBox="0 0 24 24"><path d="m9 5 8 7-8 7z"/></svg></button>
+        <button class="tl-btn" data-tl="last" title="Last frame"><svg viewBox="0 0 24 24"><path d="M16 5h2v14h-2zM6 5l9 7-9 7z"/></svg></button>
+        <span class="tl-sep"></span>
+        <button class="tl-btn" data-tl="duplicate" title="Duplicate frame"><svg viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg></button>
+        <button class="tl-btn" data-tl="delete" title="Delete frame"><svg viewBox="0 0 24 24"><path d="M9 3h6l1 2h4v2H4V5h4zm-3 6h12l-1 12H7z"/></svg></button>
+        <button class="tl-btn" data-tl="more" title="More frame commands"><svg viewBox="0 0 24 24"><path d="M5 10a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm7 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4zm7 0a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/></svg></button>
+        <span id="tl-info"></span>
+        <span class="spacer"></span>
+        <button class="btn tl-twitch" data-tl="twitch" title="Resize and check for Twitch or Discord, then save">Export for Stream…</button>
+        <button class="tl-btn" data-tl="close" title="Hide the timeline"><svg viewBox="0 0 24 24"><path d="m6.4 5 5.6 5.6L17.6 5 19 6.4 13.4 12l5.6 5.6-1.4 1.4-5.6-5.6L6.4 19 5 17.6l5.6-5.6L5 6.4z"/></svg></button>
+      </header>
+      <div id="tl-frames"></div>
+    </section>
+
+    <aside id="panels">
+      <section class="panel" id="layers-panel">
+        <h2>Layers <span id="target-chip" hidden></span></h2>
+        <div class="layer-props">
+          <select id="blend-mode" title="Blend mode"></select>
+          <label class="opacity" title="Layer opacity">Opacity
+            <input id="layer-opacity" type="range" min="0" max="100" step="1">
+            <output id="layer-opacity-value">100%</output>
+          </label>
+        </div>
+        <ol id="layer-list"></ol>
+        <footer class="panel-actions">
+          <button data-cmd="layer-new" title="New layer (Ctrl+Shift+N)">
+            <svg viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg>
+          </button>
+          <button data-cmd="mask-add" title="Add layer mask (reveals the selection if there is one) · Alt-click: hide instead">
+            <svg viewBox="0 0 24 24"><path fill-rule="evenodd" d="M3 5h18v14H3zm9 2.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9z"/></svg>
+          </button>
+          <button data-cmd="new-adj-menu" title="New adjustment layer">
+            <svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zm0 2v14a7 7 0 0 0 0-14z"/></svg>
+          </button>
+          <button data-cmd="new-group" title="New group (Ctrl+G groups the active layer)">
+            <svg viewBox="0 0 24 24"><path d="M3 5a2 2 0 0 1 2-2h4.6l2 2H19a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2zm2 2v11h14V7z"/></svg>
+          </button>
+          <button data-cmd="layer-style" title="Layer style: drop shadow, glow, stroke… (or double-click the layer)">
+            <svg viewBox="0 0 24 24"><text x="3" y="17" font-size="14" font-style="italic" font-weight="700" font-family="Georgia, serif" fill="currentColor">fx</text></svg>
+          </button>
+          <button data-cmd="layer-dup" title="Duplicate layer">
+            <svg viewBox="0 0 24 24"><path d="M8 3h11a2 2 0 0 1 2 2v11h-2V5H8zM5 7h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2zm0 2v10h10V9z"/></svg>
+          </button>
+          <button data-cmd="layer-up" title="Move up (Ctrl+])">
+            <svg viewBox="0 0 24 24"><path d="M12 5l7 7-1.4 1.4L13 8.8V19h-2V8.8l-4.6 4.6L5 12z"/></svg>
+          </button>
+          <button data-cmd="layer-down" title="Move down (Ctrl+[)">
+            <svg viewBox="0 0 24 24"><path d="M12 19l-7-7 1.4-1.4 4.6 4.6V5h2v10.2l4.6-4.6L19 12z"/></svg>
+          </button>
+          <span class="spacer"></span>
+          <button data-cmd="layer-del" title="Delete layer">
+            <svg viewBox="0 0 24 24"><path d="M9 3h6l1 2h4v2H4V5h4zm-3 6h12l-1 12H7z"/></svg>
+          </button>
+        </footer>
+      </section>
+
+      <section class="panel" id="dock">
+        <nav class="tabs" role="tablist">
+          <button data-tab="history" class="on" role="tab">History</button>
+          <button data-tab="paths" role="tab">Paths</button>
+          <button data-tab="actions" role="tab">Actions</button>
+        </nav>
+        <div class="tab-pane" data-pane="history">
+          <ol id="history-list"></ol>
+        </div>
+        <div class="tab-pane" data-pane="paths" hidden>
+          <ol id="path-list"></ol>
+          <footer class="panel-actions">
+          <button data-cmd="path-fill" title="Fill path with the foreground color">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5"/></svg>
+          </button>
+          <button data-cmd="path-stroke" title="Stroke path with the Brush (its size and the foreground color)">
+            <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" d="M12 4.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z"/></svg>
+          </button>
+          <button data-cmd="path-select" title="Load path as a selection (Ctrl+Enter)">
+            <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-dasharray="3 2.2" d="M12 4.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z"/></svg>
+          </button>
+          <button data-cmd="path-from-selection" title="Make work path from selection">
+            <svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="1.6" d="M5 17 9 6l7 2 3 9z"/><rect x="3.5" y="15.5" width="3" height="3"/><rect x="7.5" y="4.5" width="3" height="3"/><rect x="14.5" y="6.5" width="3" height="3"/><rect x="17.5" y="15.5" width="3" height="3"/></svg>
+          </button>
+          <button data-cmd="path-new" title="New path">
+            <svg viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg>
+          </button>
+          <span class="spacer"></span>
+          <button data-cmd="path-delete" title="Delete path">
+            <svg viewBox="0 0 24 24"><path d="M9 3h6l1 2h4v2H4V5h4zm-3 6h12l-1 12H7z"/></svg>
+          </button>
+        </footer>
+        </div>
+        <div class="tab-pane" data-pane="actions" hidden>
+          <ol id="action-list"></ol>
+          <footer class="panel-actions">
+            <button data-cmd="action-stop" title="Stop recording">
+              <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
+            </button>
+            <button data-cmd="action-record" class="rec" title="Start recording into the selected action">
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="6.5"/></svg>
+            </button>
+            <button data-cmd="action-play" title="Play the selected action (or from the selected step)">
+              <svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg>
+            </button>
+            <button data-cmd="action-new" title="New action">
+              <svg viewBox="0 0 24 24"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z"/></svg>
+            </button>
+            <button data-cmd="batch" title="Batch: play an action on many files (File › Automate › Batch)">
+              <svg viewBox="0 0 24 24"><path d="M4 4h11v3H7v8H4zm4 4h12v12H8zm3 3v6h6v-6z"/></svg>
+            </button>
+            <span class="spacer"></span>
+            <button data-cmd="action-delete" title="Delete the selected action or step">
+              <svg viewBox="0 0 24 24"><path d="M9 3h6l1 2h4v2H4V5h4zm-3 6h12l-1 12H7z"/></svg>
+            </button>
+          </footer>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <footer id="status">
+    <span id="status-zoom">100%</span>
+    <span id="status-size"></span>
+    <span id="status-pos"></span>
+    <span class="spacer"></span>
+    <span id="status-msg"></span>
+    <span id="status-mem"></span>
+  </footer>
+
+  <dialog id="new-dialog">
+    <form method="dialog">
+      <h3>New Document</h3>
+      <div class="presets-label">Social media</div>
+      <div class="presets">
+        <button type="button" data-size="1080x1080" title="1080 × 1080">Instagram post</button>
+        <button type="button" data-size="1080x1350" title="1080 × 1350">Instagram portrait</button>
+        <button type="button" data-size="1080x1920" title="1080 × 1920">Story / Reel / TikTok</button>
+        <button type="button" data-size="1280x720" title="1280 × 720">YouTube thumbnail</button>
+        <button type="button" data-size="1640x624" title="1640 × 624">Facebook cover</button>
+        <button type="button" data-size="1500x500" title="1500 × 500">X header</button>
+        <button type="button" data-size="1000x1500" title="1000 × 1500">Pinterest pin</button>
+      </div>
+      <div class="presets-label">Stream</div>
+      <div class="presets">
+        <button type="button" data-size="448x448" data-target="emote" title="448 × 448, transparent: room to draw, exports at 112 / 56 / 28">Twitch emote</button>
+        <button type="button" data-size="224x224" data-target="animated" title="224 × 224, transparent, with a timeline: exports at 112 / 56 / 28">Animated emote</button>
+        <button type="button" data-size="288x288" data-target="badge" title="288 × 288, transparent: exports at 72 / 36 / 18">Sub badge</button>
+        <button type="button" data-size="512x512" data-target="dEmoji" title="512 × 512, transparent: exports at 128 for Discord">Discord emoji</button>
+        <button type="button" data-size="320x320" data-target="dStickerAnim" title="320 × 320, transparent, with a timeline: an animated Discord sticker (APNG)">Discord sticker</button>
+        <button type="button" data-size="320x160" title="320 × 160">Twitch panel</button>
+        <button type="button" data-size="1920x1080" title="1920 × 1080">Overlay / offline screen</button>
+      </div>
+      <div class="presets-label">Screen &amp; print</div>
+      <div class="presets">
+        <button type="button" data-size="1920x1080" title="1920 × 1080">Full HD</button>
+        <button type="button" data-size="3840x2160" title="3840 × 2160">4K</button>
+        <button type="button" data-size="2480x3508" title="2480 × 3508">A4 300 dpi</button>
+        <button type="button" data-size="2550x3300" title="2550 × 3300">Letter 300 dpi</button>
+        <button type="button" data-size="1800x1200" title="1800 × 1200">6 × 4 in photo</button>
+        <button type="button" data-size="800x600" title="800 × 600">800 × 600</button>
+      </div>
+      <div class="row">
+        <label>Width <input name="w" type="number" min="1" max="30000" required></label>
+        <label>Height <input name="h" type="number" min="1" max="30000" required></label>
+      </div>
+      <label>Background
+        <select name="bg">
+          <option value="white">White</option>
+          <option value="transparent">Transparent</option>
+          <option value="fg">Foreground color</option>
+          <option value="bg">Background color</option>
+        </select>
+      </label>
+      <menu>
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="primary">Create</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="twitch-dialog">
+    <form method="dialog">
+      <h3>Export for Stream</h3>
+      <div class="tw-body">
+        <div class="tw-settings">
+          <div class="tw-tabs" role="radiogroup" aria-label="Platform">
+            <label><input type="radio" name="tw-platform" value="twitch"><span>Twitch</span></label>
+            <label><input type="radio" name="tw-platform" value="discord"><span>Discord</span></label>
+          </div>
+          <div class="tw-seg" id="tw-targets" role="radiogroup" aria-label="What you're making"></div>
+          <label class="tw-row" id="tw-mode-row">Upload mode
+            <select id="tw-mode">
+              <option value="manual">Manual: three sizes</option>
+              <option value="auto">Auto-resize: one file</option>
+            </select>
+          </label>
+          <label class="tw-row" id="tw-auto-row">File size
+            <select id="tw-auto-size"></select>
+          </label>
+          <label class="tw-row">File name
+            <input id="tw-name" type="text" spellcheck="false">
+          </label>
+          <label class="tw-check"><input type="checkbox" id="tw-sharpen" checked> Sharpen the small sizes</label>
+          <label class="tw-check" id="tw-pad-row"><input type="checkbox" id="tw-pad" checked> Pad to a square</label>
+          <div id="tw-anim-opts">
+            <label class="tw-row">Colors
+              <select id="tw-colors">
+                <option value="fit">Automatic: best that fits</option>
+                <option value="full" id="tw-colors-full">Full color (soft edges)</option>
+                <option value="256">256</option><option value="128">128</option><option value="64">64</option><option value="32">32</option>
+              </select>
+            </label>
+            <label class="tw-check"><input type="checkbox" id="tw-dither"> Dither (smoother gradients, bigger files)</label>
+            <label class="tw-check" id="tw-reduce-row"><input type="checkbox" id="tw-reduce" checked> Reduce to 60 frames</label>
+            <label class="tw-check" id="tw-fps-row"><input type="checkbox" id="tw-fps" checked> <span id="tw-fps-label">Limit to 60 fps</span></label>
+          </div>
+        </div>
+        <div class="tw-out">
+          <div id="tw-previews"></div>
+          <ul id="tw-checks"></ul>
+        </div>
+      </div>
+      <menu>
+        <span id="tw-status" class="tw-status"></span>
+        <span class="spacer"></span>
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="primary" id="tw-save">Save Files…</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="adj-dialog">
+    <form method="dialog">
+      <h3 id="adj-title"></h3>
+      <canvas id="adj-histogram" width="320" height="100" hidden></canvas>
+      <div id="adj-fields"></div>
+      <menu>
+        <label class="check"><input type="checkbox" id="adj-preview" checked> Preview</label>
+        <span class="spacer"></span>
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="primary">OK</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="fx-dialog">
+    <form method="dialog">
+      <h3>Layer Style</h3>
+      <div class="fx-body">
+        <ul id="fx-list"></ul>
+        <div id="fx-fields"></div>
+      </div>
+      <menu>
+        <span class="spacer"></span>
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="primary">OK</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <dialog id="gallery-dialog">
+    <div class="gal">
+      <nav class="gal-nav">
+        <button data-tab="quick" class="on">Quick Actions</button>
+        <button data-tab="looks">Looks</button>
+        <button data-tab="effects">Effects</button>
+      </nav>
+      <div class="gal-sub" id="gal-sub"></div>
+      <div id="gal-grid"></div>
+      <footer class="gal-bar">
+        <label class="gal-amount" hidden>Intensity <input type="range" id="gal-amount" min="0" max="100" value="100"> <output id="gal-amount-out">100%</output></label>
+        <button type="button" class="btn" id="gal-cube" hidden>Load .cube…</button>
+        <span class="spacer"></span>
+        <button type="button" id="gal-cancel">Close</button>
+        <button type="button" class="primary" id="gal-apply" disabled>Apply</button>
+      </footer>
+    </div>
+  </dialog>
+
+  <script src="vendor/ag-psd.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
