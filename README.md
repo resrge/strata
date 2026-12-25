@@ -23,6 +23,31 @@ npm start
 
 ## Features
 
+**New in 0.21 — Smart Objects, Artboards, Export As, Type, Live Subathon**
+- *Smart Objects* (Layer › Smart Objects, or Filter › Convert for Smart Filters): any layer, text, shape or whole group becomes a Smart Object.
+  - Scale, rotate, skew, distort and warp it as often as you like — it's always redrawn from the original, so it never goes blurry. Image Size and canvas turns keep it sharp too.
+  - Filters and adjustments on it become **Smart Filters**: listed under the layer, each with an eye, double-click to change, ✕ to remove.
+  - **Edit Contents** (double-click the thumbnail) opens the inside in its own tab, layers and editable text included; Ctrl+S there updates it here.
+  - **Replace Contents** puts a new photo in the same frame (fill, fit or same scale) — every linked copy updates; **New Smart Object via Copy** makes an independent one.
+  - Saved in `.strata` files; PSD export writes them as Photoshop Smart Objects.
+- *Artboards* (Layer › New Artboard): several sizes side by side in one document — YouTube thumbnail, Short / Reel 9:16, square post, Twitch panel and banner, X header, Discord banner or your own. **Copy the design** from another artboard and fit / fill it to the new size (text, shapes and Smart Objects stay sharp). Each artboard clips its own layers and has its own background (Layer › Artboard Options).
+- *Export As* (Ctrl+Alt+Shift+W): PNG, JPG or WebP (AVIF where the system can encode it) with a quality slider, scale, a live preview and the real file size; every artboard at once into a folder. **Export as PDF**: one page per artboard, sized from the document's resolution.
+- *PSD export* keeps pixels outside the canvas, artboards, Smart Objects and more text settings (tracking, leading, underline, caps, warp).
+- *Type*:
+  - A **Type** tab (and Type menu) with Character and Paragraph settings: font, size, leading, tracking, color, bold, italic, underline, strikethrough, all caps, alignment.
+  - A **font picker** with live previews of every installed font, search, favorites ★ and recent fonts.
+  - **Text styles** for thumbnails: Bold Outline, YouTube Pop, 3D Block, Gradient Fire, Neon, Chrome, Sticker, Gamer Green, Soft Shadow — the outline, shadow and glow are a layer style you can fine-tune.
+  - **Gradient fill** and **3D block** (extrude) for the letters themselves.
+  - **Warp Text**: Arc, Arch, Bulge, Flag, Wave, Rise, Fish, Squeeze, Inflate — the text stays editable.
+  - **Type on a Path**: text follows a Pen path or a shape's outline; slide it along the path.
+- *Live Subathon*: File › Send to Metrr Studio on a Subathon graphic now offers **Live Subathon** — Metrr Studio 0.23 draws the graphic itself with its live subathon timer and your sub, bit or follow count, ticking goals off as they're reached. Change goals, layout or style in Strata and it updates on stream.
+
+**New in 0.20.1 — Subathon generator** (File › Subathon Graphic, or Home › Overlays & alerts)
+- Type your goals one per line (`50 Face reveal`, `1k Tattoo`, `$500 Charity`), the current count and unit (subs, bits, $…), and pick a layout: Goal List, Goal Bar, Timer Card, How It Works, or a Full Overlay with all of them on a transparent 1920 × 1080.
+- Five styles (Neon, Candy, Clean, Gamer, Cozy) plus your own accent color, with a live preview. Reached goals are ticked off, the next one is highlighted, and the bar fills toward it.
+- Everything comes out as editable text and shape layers in one group. Run File › Subathon Graphic again on that document to change the count or goals: the group is rebuilt in place (one undo step) and your other layers stay. The settings are saved in the `.strata` file.
+- Send it to Metrr Studio as a Live link and each update shows on stream straight away.
+
 **New in 0.20 — on-device AI, brushes, pro color, settings**
 - *AI (runs on this computer — no upload, no account; the models ship with the installer):*
   - Sharper Remove Background and Select Subject (IS-Net, looks at a 1024 px copy instead of 320 px).
@@ -266,6 +291,11 @@ npm start
 - Strata edits in 8 bits per channel. 16-bit files open (dithered) and export, but editing is 8-bit; CMYK proofing is an approximation, not an ICC conversion.
 - Custom shortcuts for commands that also work in text boxes (Undo, Copy, Paste…) can't be changed.
 - The AI models make the installer about 100 MB bigger.
+- Smart Filters on a Smart Object run on its pixels on the canvas: after Image Size, a filtered Smart Object keeps its resampled pixels until it's transformed or edited again.
+- Edit Contents updates the original document when you switch back to its tab (not while you're still in the contents tab).
+- Text on a path shows straight while you type; 3D block isn't drawn along a path. Gradient, 3D block and path text go into PSD files as pixels (Photoshop has no matching text setting).
+- AVIF export depends on the system's encoder; it's greyed out where it isn't available.
+- Artboards are laid out left to right; moving or resizing an artboard after it's made isn't supported yet.
 - Each open document has its own engine, so many big documents at once use a lot of memory.
 - Moving selected pixels leaves a transparent hole, even on the Background layer (Photoshop fills it with the background color).
 - Merging a Pass Through group composites it on its own, so blend modes and adjustments inside it stop affecting the layers below (Photoshop does the same; Strata warns you).

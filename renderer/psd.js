@@ -192,14 +192,19 @@ function effectsFor(fx) {
 }
 
 // Returns the PSD file as a Uint8Array. Call after compositing (engine.outputPixels is the flattened image).
-export function exportPsd(engine, layers) {
+// extras: { content(l) -> {x,y,w,h,data} incl. pixels outside the canvas,
+//           smart(l) -> { png: Uint8Array, w, h, corners: [{x,y}×4] } for Smart Objects }
+export function exportPsd(engine, layers, extras = {}) {
   exportPsd.skipped = [];
   const { writePsdUint8Array } = psdLib();
   const W = engine.width, H = engine.height;
   const convert = (l) => {
     if (l.kind === 'group') {
       const g = { name: l.name, hidden: !l.visible, opacity: l.opacity, blendMode: TO_PSD[BLEND_MODES[l.blend][0]] ?? 'pass through', opened: !l.collapsed, children: l.children.map(convert).filter(Boolean) };
-      if (l.mask?.has) g.mask = maskFor(l);
+      if (l.artboard) {
+        const a = l.artboard, c = a.bg && a.bg !== 'transparent' ? a.bg : null;
+        g.artboard = { rect: { top: a.y, left: a.x, bottom: a.y + a.h, right: a.x + a.w }, guideIndices: [], presetName: '', color: c ? { r: c[0], g: c[1], b: c[2] } : { r: 255, g: 255, b: 255 }, backgroundType: c ? 1 : 0 };
+      } else if (l.mask?.has) g.mask = maskFor(l);
       return g;
     }
     if (l.kind === 'adjust') {
@@ -209,7 +214,8 @@ export function exportPsd(engine, layers) {
       if (l.mask?.has) a.mask = maskFor(l);
       return a;
     }
-    const b = engine.layerBounds(l.id);
+    const full = extras.content?.(l) ?? null; // includes what's outside the canvas
+    const b = full ?? engine.layerBounds(l.id);
     const layer = {
       name: l.name,
       hidden: !l.visible,
@@ -218,17 +224,30 @@ export function exportPsd(engine, layers) {
       left: b?.x ?? 0,
       top: b?.y ?? 0,
     };
-    if (b) layer.imageData = { width: b.w, height: b.h, data: engine.readRect(l.id, b.x, b.y, b.w, b.h) };
+    if (b) layer.imageData = { width: b.w, height: b.h, data: full ? full.data : engine.readRect(l.id, b.x, b.y, b.w, b.h) };
+    const so = l.smart && extras.smart?.(l);
+    if (so) {
+      const id = so.id;
+      if (!linked.some((f) => f.id === id)) linked.push({ id, name: `${l.name || 'Smart Object'}.png`, type: 'png ', creator: '8BIM', data: so.png });
+      layer.placedLayer = { id: crypto.randomUUID(), placed: id, type: 'raster', width: so.w, height: so.h, transform: so.corners.flatMap((p) => [p.x, p.y]) };
+    }
     if (l.mask?.has) layer.mask = maskFor(l);
     const effects = effectsFor(l.fx);
     if (effects) layer.effects = effects;
-    if (l.text) {
+    // Gradient fills, 3D blocks and text on a path have no Photoshop text equivalent: those stay as their pixels
+    if (l.text && !(l.text.fill?.type === 'gradient') && !(l.text.extrude?.depth > 0) && !l.text.onPath) {
       const t = l.text;
+      const PS_WARPS = { arc: 'arc', arch: 'arch', bulge: 'bulge', flag: 'flag', wave: 'wave', rise: 'rise', fish: 'fish', squeeze: 'squeeze', inflate: 'inflate' };
       layer.text = {
         text: t.content.replace(/\n/g, '\r'),
         transform: [1, 0, 0, 1, t.x, t.y],
-        style: { font: { name: psFontName(t.font) }, fontSize: t.size, fauxBold: t.bold, fauxItalic: t.italic, fillColor: rgb(t.color) },
+        style: {
+          font: { name: psFontName(t.font) }, fontSize: t.size, fauxBold: t.bold, fauxItalic: t.italic, fillColor: rgb(t.color),
+          ...(t.tracking ? { tracking: t.tracking } : {}), ...(t.leading ? { autoLeading: false, leading: (t.size * t.leading) / 100 } : {}),
+          ...(t.underline ? { underline: true } : {}), ...(t.strike ? { strikethrough: true } : {}), ...(t.caps ? { fontCaps: 2 } : {}),
+        },
         paragraphStyle: { justification: t.align },
+        ...(t.warp?.style && PS_WARPS[t.warp.style] ? { warp: { style: PS_WARPS[t.warp.style], value: t.warp.bend, perspective: 0, perspectiveOther: 0, rotate: 'horizontal' } } : {}),
       };
     }
     return layer;
@@ -238,12 +257,20 @@ export function exportPsd(engine, layers) {
     for (let i = 0; i < W * H; i++) { const v = plane[i]; data[i * 4] = data[i * 4 + 1] = data[i * 4 + 2] = v; data[i * 4 + 3] = 255; }
     return { left: 0, top: 0, right: W, bottom: H, defaultColor: l.mask.fill, disabled: !l.mask.on, imageData: { width: W, height: H, data } };
   };
+  const linked = [];
   const children = layers.map(convert).filter(Boolean);
   const composite = { width: W, height: H, data: new Uint8ClampedArray(engine.outputPixels()) };
   const psd = { width: W, height: H, imageData: composite, children };
+  if (linked.length) psd.linkedFiles = linked;
   try {
     return writePsdUint8Array(psd, { generateThumbnail: false });
   } catch (err) {
+    if (linked.length) { // Smart Objects are the next most fragile: keep them as pixels
+      const unplace = (list) => list.forEach((c) => { delete c.placedLayer; if (c.children) unplace(c.children); });
+      unplace(children);
+      delete psd.linkedFiles;
+      try { return writePsdUint8Array(psd, { generateThumbnail: false }); } catch { /* fall through */ }
+    }
     // Text engine data is the most fragile part; fall back to plain pixel layers for text.
     const strip = (list) => list.forEach((c) => { delete c.text; if (c.children) strip(c.children); });
     strip(children);

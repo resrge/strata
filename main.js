@@ -85,6 +85,7 @@ function buildMenu() {
       submenu: [
         item('&New…', 'CmdOrCtrl+N', 'new'),
         item('New from &Clipboard', 'CmdOrCtrl+Alt+N', 'new-from-clipboard'),
+        item('Su&bathon Graphic…', undefined, 'subathon'),
         item('&Open…', 'CmdOrCtrl+O', 'open'),
         item('&Home', 'CmdOrCtrl+Alt+H', 'home'),
         item('&Place Image as Layer…', 'CmdOrCtrl+Shift+P', 'place'),
@@ -96,7 +97,8 @@ function buildMenu() {
         { type: 'separator' },
         item('&Save', 'CmdOrCtrl+S', 'save'),
         item('Save &As…', 'CmdOrCtrl+Shift+S', 'save-as'),
-        item('&Export as PNG…', 'CmdOrCtrl+Alt+Shift+W', 'export'),
+        item('&Export As…', 'CmdOrCtrl+Alt+Shift+W', 'export-as'),
+        item('Export as P&NG…', undefined, 'export'),
         item('Save Animated &GIF…', undefined, 'export-gif'),
         item('Save Animated &PNG (APNG)…', undefined, 'export-apng'),
         item('Export for &Stream…', 'CmdOrCtrl+Alt+T', 'export-twitch'),
@@ -106,7 +108,8 @@ function buildMenu() {
         item('Lin&ked Graphics…', undefined, 'links'),
         item('Export as P&SD…', undefined, 'export-psd'),
         item('Export as &TIFF…', undefined, 'export-tiff'),
-        item('Export as 16-bit P&NG…', undefined, 'export-png16'),
+        item('Export as 16-bit PN&G…', undefined, 'export-png16'),
+        item('Export as P&DF…', undefined, 'export-pdf'),
         { type: 'separator' },
         { label: 'A&utomate', submenu: [
           item('&Batch…', undefined, 'batch'),
@@ -265,6 +268,23 @@ function buildMenu() {
         item('Layer via Cu&t', 'CmdOrCtrl+Shift+J', 'layer-via-cut'),
         item('&Rasterize Type / Shape', undefined, 'rasterize-type'),
         { type: 'separator' },
+        item('New Art&board…', undefined, 'artboard-new'),
+        item('Artboard O&ptions…', undefined, 'artboard-options'),
+        {
+          label: 'Smart &Objects',
+          submenu: [
+            item('&Convert to Smart Object', undefined, 'smart-convert'),
+            item('New Smart Object via &Copy', undefined, 'smart-copy'),
+            { type: 'separator' },
+            item('&Edit Contents', undefined, 'smart-edit'),
+            item('&Replace Contents…', undefined, 'smart-replace'),
+            item('E&xport Contents…', undefined, 'smart-export'),
+            { type: 'separator' },
+            item('Show / Hide Smart &Filters', undefined, 'smart-filters-toggle'),
+            item('R&asterize', undefined, 'smart-rasterize'),
+          ],
+        },
+        { type: 'separator' },
         item('Layer St&yle…', undefined, 'layer-style'),
         item('C&lear Layer Style', undefined, 'clear-style'),
         { type: 'separator' },
@@ -295,6 +315,18 @@ function buildMenu() {
       ],
     },
     {
+      label: 'T&ype',
+      submenu: [
+        item('&Character && Paragraph', undefined, 'type-panel'),
+        { type: 'separator' },
+        item('&Warp Text…', undefined, 'type-warp'),
+        item('Type on &Path', undefined, 'type-on-path'),
+        item('&Remove from Path', undefined, 'type-off-path'),
+        { type: 'separator' },
+        item('Rasteri&ze Type Layer', undefined, 'rasterize-type'),
+      ],
+    },
+    {
       label: '&Select',
       submenu: [
         item('&All', 'CmdOrCtrl+A', 'select-all', shown),
@@ -316,6 +348,7 @@ function buildMenu() {
       submenu: [
         item('Looks && &Effects Gallery…', 'CmdOrCtrl+Shift+F', 'gallery'),
         item('Load &Color Lookup (.cube)…', undefined, 'load-cube'),
+        item('Convert for &Smart Filters', undefined, 'smart-convert'),
         { type: 'separator' },
         item('&Last Filter', 'CmdOrCtrl+F', 'filter-last'),
         item('Last Filter with &Dialog…', 'CmdOrCtrl+Alt+F', 'filter-last-dialog'),
@@ -540,6 +573,10 @@ const SAVE_FILTERS = {
   project: [{ name: 'Strata project', extensions: ['strata'] }],
   png: [{ name: 'PNG image', extensions: ['png'] }],
   psd: [{ name: 'Photoshop document', extensions: ['psd'] }],
+  pdf: [{ name: 'PDF document', extensions: ['pdf'] }],
+  jpeg: [{ name: 'JPEG image', extensions: ['jpg', 'jpeg'] }],
+  webp: [{ name: 'WebP image', extensions: ['webp'] }],
+  avif: [{ name: 'AVIF image', extensions: ['avif'] }],
   gif: [{ name: 'Animated GIF', extensions: ['gif'] }],
   tiff: [{ name: 'TIFF image', extensions: ['tif', 'tiff'] }],
   actions: [{ name: 'Strata actions', extensions: ['strata-actions', 'json'] }],
@@ -923,6 +960,24 @@ ipcMain.handle('report:open', (_e, url) => {
   if (ok) shell.openExternal(url);
   return ok;
 });
+// Export As with several files: pick a folder once, then write them all (never overwriting silently).
+ipcMain.handle('file:saveMany', async (_e, files) => {
+  if (!Array.isArray(files) || !files.length || files.length > 200) return null;
+  const r = await dialog.showOpenDialog(win, { title: 'Export to folder', properties: ['openDirectory', 'createDirectory'] });
+  if (r.canceled || !r.filePaths[0]) return null;
+  const dir = r.filePaths[0];
+  let count = 0;
+  for (const f of files) {
+    const base = path.basename(String(f.name || 'export.png')).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-');
+    let target = path.join(dir, base), n = 2;
+    const ext = path.extname(base), stem = base.slice(0, base.length - ext.length);
+    while (await fs.access(target).then(() => true, () => false)) target = path.join(dir, `${stem} (${n++})${ext}`);
+    await fs.writeFile(target, Buffer.from(f.bytes));
+    count++;
+  }
+  return { count, folder: path.basename(dir) };
+});
+
 ipcMain.handle('report:save', async (_e, text) => {
   const r = await dialog.showSaveDialog(win, { defaultPath: 'Strata problem report.txt', filters: [{ name: 'Text', extensions: ['txt'] }] });
   if (r.canceled || !r.filePath) return null;

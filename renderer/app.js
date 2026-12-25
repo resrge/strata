@@ -11,6 +11,9 @@ import { encodeGif, encodeGifToFit } from './gif.js';
 import { TARGETS, PLATFORMS, targetsFor, defaultTarget, minDelay, limitFps, resizeImage, padSquare, reduceFrames, flashesPerSecond, checkExport, opaqueCorners, fileNameFor, formatBytes, trimRect } from './emotes.js';
 import { encodeApng, encodeApngToFit } from './apng.js';
 import { subjectMask, inpaint, inpaintWindow, upscale, preloadModel } from './ai.js';
+import { xfCorners, captureXf, identityXf, forwardOf, xfThrough, xfShift, fitContents, resizeContents, smartLabel } from './smart.js';
+import { ARTBOARD_PRESETS, nextArtboardSpot, canvasFor, fitArtboard, applyAffine, exportNames, EXPORT_FORMATS, extFor, formatBytes as fmtBytes, buildPdf } from './artboards.js';
+import { SUB_LAYOUTS, SUB_THEMES, SUB_DEFAULTS, subathonTemplate, parseGoals, progress as subProgress } from './subathon.js';
 import { TEMPLATES, TEMPLATE_GROUPS, QUICK_SIZES, geoPath, textProps, fxFrom, rgb as rgbHex, drawTemplatePreview } from './templates.js';
 import { DEFAULT_FX } from './effects.js';
 import { PRESETS as MOTIONS, planMotion } from './animate.js';
@@ -20,7 +23,7 @@ import { detectSky, skyBottom, SKIES, paintSky, coverRect } from './sky.js';
 import { TIPS, TOUR, WORKSPACES, cleanWorkspace, accelFromEvent, accelLabel, normalizeAccel, shortcutOwner, validAccel, RESERVED, buildReport, issueUrl, redact } from './learn.js';
 import { BUILTIN_PRESETS, DYNAMICS, makeTip, dabParams, smoothStep, smoothingRadius, parseAbr, shrinkTip, tipToB64, tipFromB64 } from './brushes.js';
 import { Rulers, Snapper, drawGrid, drawGuides, drawSmartGuides, boxLines, UNITS, toUnit, fromUnit, formatUnit, pxPerUnit, niceStep } from './guides.js';
-import { FONTS, renderText, textBounds, layerNameFor, TextEditor } from './text.js';
+import { FONTS, renderText, textBounds, layerNameFor, TextEditor, TEXT_WARPS, TEXT_STYLES, styleTextProps, paintedBounds } from './text.js';
 import { openLayerStyle, hasEffects } from './effects.js';
 import { ICONS } from './icons.js';
 import { askForm, ADJUSTMENTS, defaultValues, adjustmentParams, QUICK_FILTERS, lastFilterValues } from './adjustments.js';
@@ -75,6 +78,7 @@ const api = window.strata ?? {
 };
 
 const $ = (s) => document.querySelector(s);
+const ICON_SMART = '<svg viewBox="0 0 24 24"><path d="M4 4h7v2H6v5H4zm16 0v7h-2V6h-5V4zM4 20v-7h2v5h5v2zm16 0h-7v-2h5v-5h2z"/><rect x="9" y="9" width="6" height="6" rx="1"/></svg>';
 const ICON_EYE = '<svg viewBox="0 0 24 24"><path d="M12 5c5 0 9 4.5 10 7-1 2.5-5 7-10 7S3 14.5 2 12c1-2.5 5-7 10-7zm0 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm0 2a2 2 0 1 1 0 4 2 2 0 0 1 0-4z"/></svg>';
 const ICON_EYE_OFF = '<svg viewBox="0 0 24 24"><path d="M3.3 2.3l18.4 18.4-1.4 1.4-3.3-3.3A10.8 10.8 0 0 1 12 19c-5 0-9-4.5-10-7 .6-1.5 2.2-3.8 4.6-5.4L1.9 3.7zM12 5c5 0 9 4.5 10 7-.4 1-1.2 2.4-2.4 3.7L15.9 12A4 4 0 0 0 12 8l-2.6-2.6C10.2 5.1 11.1 5 12 5z"/></svg>';
 
@@ -217,7 +221,7 @@ async function init() {
   selectTool('brush');
   startupHome();
   updateSwatches();
-  window.app = { state, get engine() { return engine; }, viewport, get history() { return history; }, runCommand, get docs() { return docs; }, switchDoc, closeDoc, openInTab, newTab, showHome, hideHome, newFromTemplate, recoverySave, removeBackground, selectSubject, colorRangeDialog, setDisplay, get display() { return display; }, exportTiff, exportPng16, documentBytes: (f) => documentBytes(f), skyReplacement, upscaleCommand, aiFillHole, selectionHole, get userBrushes() { return userBrushes; }, applyPreset, get actions() { return actions; }, playAction, runBatch, showTab, documentBytes, newDocument, selectTool, openBytes, get tf() { return tf; }, applyTransform, cancelTransform, renderFrames, frameCommand, applyFrame, refreshTwitch, get tw() { return tw; }, get animPlay() { return animPlay; }, get textEdit() { return textEdit; }, commitText }; // for debugging & tests
+  window.app = { state, get engine() { return engine; }, viewport, get history() { return history; }, runCommand, get docs() { return docs; }, switchDoc, closeDoc, openInTab, newTab, showHome, hideHome, newFromTemplate, recoverySave, removeBackground, selectSubject, newArtboardDialog, exportAsDialog, exportPdfDialog, convertToSmart, editSmartContents, replaceSmartContents, saveDocument, get activeDoc() { return activeDoc; }, subathonDialog, colorRangeDialog, setDisplay, get display() { return display; }, exportTiff, exportPng16, documentBytes: (f) => documentBytes(f), skyReplacement, upscaleCommand, aiFillHole, selectionHole, get userBrushes() { return userBrushes; }, applyPreset, get actions() { return actions; }, playAction, runBatch, showTab, documentBytes, newDocument, selectTool, openBytes, get tf() { return tf; }, applyTransform, cancelTransform, renderFrames, frameCommand, applyFrame, refreshTwitch, get tw() { return tw; }, get animPlay() { return animPlay; }, get textEdit() { return textEdit; }, commitText }; // for debugging & tests
 }
 
 /* ---------------------------------------------------------------- */
@@ -236,6 +240,10 @@ function newDocument(w, h, { background = 'white', name = 'Untitled', filePath =
   state.anim = anim;
   state.docTarget = null;
   state.links = [];
+  state.subathon = null;
+  state.smartStore = new Map();
+  state.smartParent = null;
+  state.artboards = null;
   if (activeDoc) activeDoc.linksChanged = false;
   engine.newDocument(w, h);
   state.paths = structuredClone(paths);
@@ -363,14 +371,20 @@ async function openBytes(file) {
             }
             const node = { id, name: l.name, visible: l.visible, opacity: l.opacity, blend: l.blend, mask, text: l.text ?? null, fx: l.fx ?? null, shape: l.shape ?? null };
             if (l.off) node.off = proj.readOff(i, l.off);
+            if (l.smart && proj.smart.has(l.smart.cid)) node.smart = l.smart;
             if (l.kind === 'group') Object.assign(node, { kind: 'group', collapsed: !!l.collapsed, children: (l.children ?? []).map(make) });
+            if (l.artboard && l.kind === 'group') node.artboard = l.artboard;
+            if (l.abBg) node.abBg = true;
             if (l.kind === 'adjust') Object.assign(node, { kind: 'adjust', adj: l.adj });
             return node;
           };
           return header.layers.map(make);
         },
       });
+      for (const [cid, c] of proj.smart) state.smartStore.set(cid, c);
+      state.artboards = Array.isArray(header.artboards) && header.artboards.length ? header.artboards : null;
       state.links = Array.isArray(header.links) ? header.links.filter((l) => l && typeof l.id === 'string' && LINK_TARGETS[l.target]) : [];
+      state.subathon = header.subathon && typeof header.subathon === 'object' ? { ...SUB_DEFAULTS, ...header.subathon } : null;
       if (header.anim?.frames?.length) {
         state.anim = animFromSave(header.anim);
         applyFrame(state.anim.current);
@@ -564,13 +578,17 @@ function layerVia(cut) {
   });
 }
 
+const projectOpts = () => ({ paths: state.paths, guides: state.guides, ppi: state.ppi, anim: animForSave(), links: state.links,
+  subathon: state.subathon, smart: state.smartStore, artboards: state.artboards ?? null });
+
 async function saveDocument(saveAs = false) {
+  if (state.smartParent && !saveAs) return saveSmartContents();
   cancelInteractions();
   let bytes;
   try {
     flash('Saving…');
     syncFrameFromLayers();
-    bytes = await encodeProject(engine, state.layers, { paths: state.paths, guides: state.guides, ppi: state.ppi, anim: animForSave(), links: state.links });
+    bytes = await encodeProject(engine, state.layers, projectOpts());
   } catch (err) {
     flash(`Couldn't save: ${err.message}`);
     return false;
@@ -599,7 +617,7 @@ async function exportPsdFile() {
   cancelInteractions();
   try {
     viewport.upload(engine.compositeAll());
-    const bytes = exportPsd(engine, state.layers);
+    const bytes = exportPsd(engine, state.layers, await psdExtras());
     const saved = await api.saveAs(bytes, `${state.docName}.psd`, 'psd');
     const skipped = exportPsd.skipped ?? [];
     if (saved) flash(skipped.length ? `Exported ${saved.name} — Photoshop has no equivalent for ${skipped.join(', ')}, so ${skipped.length === 1 ? 'it was' : 'they were'} left out (the flattened preview in the PSD still shows ${skipped.length === 1 ? 'it' : 'them'})` : `Exported ${saved.name}`);
@@ -617,8 +635,8 @@ async function exportPng() {
 // The current document as a file: 'png' | 'jpeg' | 'psd' | 'strata'.
 async function documentBytes(format, quality = 90) {
   viewport.upload(engine.compositeAll());
-  if (format === 'psd') return exportPsd(engine, state.layers);
-  if (format === 'strata') { syncFrameFromLayers(); return encodeProject(engine, state.layers, { paths: state.paths, guides: state.guides, ppi: state.ppi, anim: animForSave(), links: state.links }); }
+  if (format === 'psd') return exportPsd(engine, state.layers, await psdExtras());
+  if (format === 'strata') { syncFrameFromLayers(); return encodeProject(engine, state.layers, projectOpts()); }
   let canvas = viewport.docCanvas;
   if (format === 'jpeg') { // JPEG has no transparency: put it on white
     canvas = document.createElement('canvas');
@@ -681,7 +699,7 @@ function updateTitle() {
 const escapeHtml = (t) => String(t).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 const DOC_KEYS = ['docName', 'guides', 'ppi', 'filePath', 'firstLabel', 'layers', 'active', 'paths', 'activePath',
-  'cloneSource', 'cloneOffset', 'layerCounter', 'maskEdit', 'viewMask', 'anim', 'docTarget', 'links'];
+  'cloneSource', 'cloneOffset', 'layerCounter', 'maskEdit', 'viewMask', 'anim', 'docTarget', 'links', 'subathon', 'smartStore', 'smartParent', 'artboards'];
 const docs = [];        // [{ id, engine, history, savedEntry, state, view, pathIdSeq, groupCounter, recovery }]
 let activeDoc = null;
 let docSeq = 0;
@@ -746,6 +764,7 @@ function showDoc(d, view = d.view) {
   updateDirty();
   rulers?.draw();
   $('#status-size').textContent = `${engine.width} × ${engine.height} px`;
+  if (d.pendingSmart?.length) setTimeout(() => { if (activeDoc === d) applyPendingSmart(d); }, 50);
 }
 
 function switchDoc(i) {
@@ -919,7 +938,7 @@ function bindTabs() {
 async function duplicateDocument() {
   cancelInteractions();
   syncFrameFromLayers();
-  const bytes = await encodeProject(engine, state.layers, { paths: state.paths, guides: state.guides, ppi: state.ppi, anim: animForSave() });
+  const bytes = await encodeProject(engine, state.layers, { ...projectOpts(), links: [], subathon: null });
   const name = `${state.docName} copy`;
   await newTab();
   if (await openBytes({ name: `${name}.strata`, path: null, bytes })) { state.docName = name; history.entries.length || renderHistory(); updateDirty(); }
@@ -942,6 +961,7 @@ async function commandEntries() {
   }
   for (const [id, m] of Object.entries(MOTIONS)) out.push({ kind: 'motion', label: `Animate: ${m.name}`, where: 'Layer › Animate', accel: '', run: () => animateLayerDialog(id) });
   for (const t of TEMPLATES) out.push({ kind: 'template', label: `New from Template: ${t.name}`, where: `Home · ${t.w} × ${t.h}`, accel: '', run: () => newFromTemplate(t.id) });
+  for (const [id, n] of SUB_LAYOUTS) out.push({ kind: 'template', label: `Subathon ${n}`, where: 'Subathon generator', accel: '', run: () => subathonDialog(id) });
   return out;
 }
 
@@ -1054,9 +1074,9 @@ const LINK_TARGETS = { metrr: 'Metrr Studio', cutline: 'Cutline' };
 const linkState = { timer: 0, busy: false, again: false };
 
 function linkTouched() {
-  if (!state.links?.some((l) => l.mode === 'live')) return;
+  if (!state.links?.some((l) => l.mode === 'live' || l.mode === 'subathon')) return;
   clearTimeout(linkState.timer);
-  linkState.timer = setTimeout(() => updateLinks({ reason: 'live', only: 'live' }), 1200);
+  linkState.timer = setTimeout(() => updateLinks({ reason: 'live', only: ['live', 'subathon'] }), 1200);
 }
 
 // The picture a link carries: the document as it looks (every frame for an animation).
@@ -1077,13 +1097,15 @@ async function writeLink(link, payload) {
     version: 1, id: link.id, name: link.name, source: 'strata', target: link.target,
     width: engine.width, height: engine.height, animated: payload.animated, frames: payload.frames, durationMs: payload.durationMs, loop: true,
     strataFile: state.filePath ?? null, rev: link.rev, updated: new Date().toISOString(),
+    // Subathon graphics: the generator settings, so Metrr can draw it live with the real timer and counts
+    ...(state.subathon && state.layers.some(isSubathonGroup) ? { subathon: { ...state.subathon }, liveSubathon: link.mode === 'subathon' } : {}),
   };
   return api.linkWrite(link.id, manifest, payload.bytes);
 }
 
 async function updateLinks({ only = null, reason = 'manual' } = {}) {
   if (!api.linkWrite) return;
-  const links = (state.links ?? []).filter((l) => !only || l.mode === only);
+  const links = (state.links ?? []).filter((l) => !only || (Array.isArray(only) ? only.includes(l.mode) : l.mode === only));
   if (!links.length) return;
   if (linkState.busy) { linkState.again = true; return; }
   if (drag || tf || textEdit) { linkTouched(); return; } // mid-edit: try again in a moment
@@ -1118,8 +1140,10 @@ async function sendToApp(target) {
           <span>Keep it updated</span><select data-k="mode">
             <option value="save">When I save in Strata</option>
             <option value="live">Live — a moment after every change</option>
-            <option value="once">No — send a copy once</option></select>
+            <option value="once">No — send a copy once</option>
+            ${target === 'metrr' && state.subathon && state.layers.some(isSubathonGroup) ? '<option value="subathon">Live Subathon — Metrr fills in the timer and counts</option>' : ''}</select>
         </div>
+        ${target === 'metrr' && state.subathon && state.layers.some(isSubathonGroup) ? '<div class="form-note"><b>Live Subathon</b>: Metrr Studio draws this subathon graphic itself, with its live timer (subs, gifts, bits and raids add time) and your sub or bit count — goals tick off on their own. Change the goals, layout or style here and it updates there.</div>' : ''}
         <div class="form-note">${engine.width} × ${engine.height}, ${moving ? `animated (${state.anim.frames.length} frames, sent as an animated PNG)` : 'transparent PNG'}.
           ${target === 'metrr' ? 'In Metrr Studio it shows up under Sources › Strata graphics: add it to any scene.' : 'In Cutline it shows up in the Media bin under Strata: drag it onto the timeline.'}
           Edits you make here then appear there by themselves.</div>
@@ -1141,6 +1165,7 @@ async function sendToApp(target) {
     updateDirty();
     if (link.mode !== 'once') { activeDoc.linksChanged = true; }
     flash(link.mode === 'once' ? `Sent a copy of “${name}” to ${app}`
+      : link.mode === 'subathon' ? `Sent “${name}” to ${app} as a Live Subathon — add it from Sources › Strata graphics; the timer and counts come from Metrr`
       : `Sent “${name}” to ${app} — it updates ${link.mode === 'live' ? 'as you edit' : 'every time you save'}${state.filePath ? '' : ' (save this document so the link survives closing it)'}`);
   } catch (err) {
     flash(`Couldn't send it: ${err.message}`);
@@ -1156,7 +1181,7 @@ async function linksDialog() {
     build: (box) => {
       const render = () => {
         box.innerHTML = `<div class="link-list">${(state.links ?? []).map((l) => `<div class="link-row" data-id="${l.id}">
-            <div><b>${escapeHtml(l.name)}</b><span class="home-card-meta">${LINK_TARGETS[l.target]} · ${l.mode === 'live' ? 'live' : 'updates when you save'}</span></div>
+            <div><b>${escapeHtml(l.name)}</b><span class="home-card-meta">${LINK_TARGETS[l.target]} · ${l.mode === 'subathon' ? 'Live Subathon' : l.mode === 'live' ? 'live' : 'updates when you save'}</span></div>
             <button type="button" data-act="update">Update now</button><button type="button" data-act="mode">${l.mode === 'live' ? 'Only on save' : 'Make live'}</button>
             <button type="button" data-act="unlink" class="ghost">Stop linking</button></div>`).join('') || '<div class="form-note">No links left.</div>'}</div>
           <div class="form-note">Stopping a link leaves the last version in the other app; it just won't change any more.
@@ -1213,7 +1238,7 @@ async function recoverySave() {
       const st = active ? state : d.state;
       const e = active ? engine : d.engine;
       const anim = active ? animForSave() : d.animSave ?? null;
-      const bytes = await encodeProject(e, st.layers, { paths: st.paths, guides: st.guides, ppi: st.ppi, anim, links: st.links });
+      const bytes = await encodeProject(e, st.layers, { paths: st.paths, guides: st.guides, ppi: st.ppi, anim, links: st.links, subathon: st.subathon, smart: st.smartStore, artboards: st.artboards });
       if (!docs.includes(d)) continue; // closed while encoding
       await api.recoveryWrite(d.id, { name: st.docName, filePath: st.filePath, width: e.width, height: e.height }, bytes);
     }
@@ -1287,6 +1312,13 @@ function renderHomeTemplates() {
   const list = TEMPLATES.filter((t) => t.group === homePrefs.group);
   $('#home-templates').innerHTML = list.map((t) => `<button class="home-card" data-template="${t.id}" title="${t.w} × ${t.h} px">
       <canvas width="320" height="180"></canvas><span class="home-card-name">${escapeHtml(t.name)}</span><span class="home-card-meta">${t.w} × ${t.h}</span></button>`).join('');
+  if (homePrefs.group === 'overlay') {
+    $('#home-templates').insertAdjacentHTML('beforeend', ['list', 'bar', 'timer', 'overlay'].map((l) => {
+      const t = subathonTemplate({ layout: l });
+      return `<button class="home-card" data-subathon="${l}" title="Opens the Subathon generator: your goals, count, timer and style"><canvas width="320" height="180"></canvas><span class="home-card-name">${escapeHtml(t.name)}</span><span class="home-card-meta">generator · ${t.w} × ${t.h}</span></button>`;
+    }).join(''));
+    $('#home-templates').querySelectorAll('[data-subathon]').forEach((b) => drawTemplatePreview(subathonTemplate({ layout: b.dataset.subathon }), b.querySelector('canvas')));
+  }
   $('#home-templates').querySelectorAll('[data-template]').forEach((b) => drawTemplatePreview(TEMPLATES.find((t) => t.id === b.dataset.template), b.querySelector('canvas')));
 }
 
@@ -1322,6 +1354,1077 @@ function timeAgo(t) {
   return new Date(t).toLocaleDateString();
 }
 
+// A template's layers as layer nodes (shapes and text are drawn by the caller, once they're in the document).
+function templateNodes(t, shapes = [], texts = []) {
+  return t.layers.map((L) => {
+    const id = engine.createLayer();
+    const node = pixelNode(id, L.name ?? (L.k === 'text' ? layerNameFor(L.content) : 'Layer'), {
+      opacity: L.opacity ?? 1, fx: fxFrom(L.fx, DEFAULT_FX),
+    });
+    if (L.k === 'grad') engine.gradient(id, { x0: L.from[0], y0: L.from[1], x1: L.to[0], y1: L.to[1], type: 0, c0: [...rgbHex(L.c0), 255], c1: [...rgbHex(L.c1), 255], dither: true });
+    else if (L.k === 'fill') engine.fill(id, rgbHex(L.color));
+    else if (L.k === 'shape') {
+      node.shape = { path: geoPath(L.geo), fill: L.fill ? rgbHex(L.fill) : null, stroke: L.stroke ? { color: rgbHex(L.stroke.color), width: L.stroke.width } : null };
+      shapes.push(node);
+    } else if (L.k === 'text') {
+      node.text = textProps(L);
+      texts.push(node);
+    }
+    return node;
+  });
+}
+
+// ---- Smart Objects ----
+// A smart layer's pixels are always rebuilt from its stored contents (state.smartStore), its
+// saved transform and its Smart Filters, so it can be scaled, warped and filtered again and again.
+
+const newCid = () => crypto.randomUUID();
+const smartContents = (l) => (l?.smart ? state.smartStore.get(l.smart.cid) ?? null : null);
+const smartXf = (l) => l.smart.xf ?? identityXf(l.smart.box);
+const contentCanvases = new WeakMap();
+function contentCanvas(c) {
+  let cv = contentCanvases.get(c);
+  if (!cv) {
+    cv = new OffscreenCanvas(c.w, c.h);
+    cv.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(c.data), c.w, c.h), 0, 0);
+    contentCanvases.set(c, cv);
+  }
+  return cv;
+}
+
+// Redraw the transformed contents into the layer (no filters). Synchronous; call inside an edit.
+function renderSmartPixels(node) {
+  const c = smartContents(node);
+  if (!c) return false;
+  const W = engine.width, H = engine.height;
+  const ft = new FreeTransform({ viewport, bitmap: contentCanvas(c), box: node.smart.box, opacity: 1 });
+  Object.assign(ft, structuredClone(smartXf(node)));
+  const b = ft.destBox();
+  let img = renderTransform(ft, { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 }), keepOff = true;
+  if (!img) { img = renderTransform(ft, { x: 0, y: 0, w: W, h: H }); keepOff = false; } // too big to keep what's outside
+  const empty = engine.createLayer();
+  engine.takeTiles(node.id, empty); // clear
+  engine.destroyLayer(empty);
+  const inside = clipToCanvas(img, W, H);
+  if (inside) engine.writePixels(node.id, inside.x, inside.y, inside.w, inside.h, inside.data);
+  node.off = keepOff ? trimOff(img, W, H) : null;
+  return true;
+}
+
+// Run the layer's Smart Filters on it. `edit` previews a change: { index (null = a new one), filter (null = left out) }.
+async function applySmartFilters(node, edit = null) {
+  let list = node.smart.filters.map((f, i) => (edit && edit.index === i ? edit.filter : f));
+  if (edit && edit.index == null && edit.filter) list.push(edit.filter);
+  list = list.filter((f) => f && f.on !== false && (f.quick ? QUICK_FILTERS[f.kind] : ADJUSTMENTS[f.kind]));
+  if (!list.length || node.smart.filtersOff) return;
+  let selKeep = -1;
+  if (engine.hasSelection) { // filters only work inside a selection: set it aside while they run
+    selKeep = engine.createLayer();
+    engine.fill(selKeep, [255, 255, 255]);
+    engine.deselect();
+  }
+  try {
+    for (const f of list) {
+      if (f.quick) await QUICK_FILTERS[f.kind].run(engine, node.id, { fg: f.values?.fg ?? state.fg, bg: f.values?.bg ?? state.bg });
+      else await ADJUSTMENTS[f.kind].run(engine, node.id, f.values);
+    }
+  } finally {
+    if (selKeep >= 0) { engine.selectionFromAlpha(selKeep, 0); engine.destroyLayer(selKeep); }
+  }
+}
+
+async function renderSmart(node, edit = null) {
+  if (!renderSmartPixels(node)) return;
+  await applySmartFilters(node, edit);
+  viewport.requestDraw();
+}
+
+// One undoable change to some Smart Objects: mutate(node) for each, then redraw them.
+let smartBusy = null;
+async function smartEdit(label, ids, mutate) {
+  await smartBusy;
+  let done;
+  smartBusy = new Promise((r) => { done = r; });
+  const before = snapshot();
+  engine.beginEdit();
+  document.body.classList.add('busy');
+  try {
+    for (const id of ids) {
+      const node = findLayer(id);
+      if (!node?.smart) continue;
+      mutate?.(node);
+      await renderSmart(node);
+    }
+  } catch (err) {
+    flash(err.message);
+  } finally {
+    document.body.classList.remove('busy');
+    pushCompound(label, engine.endEdit(), before, snapshot());
+    viewport.requestDraw();
+    done();
+  }
+}
+
+async function applySmartTransform(t) {
+  tf = null;
+  const node = findLayer(t.layerId), xf = captureXf(t.ft);
+  if (!node?.smart || JSON.stringify(xf) === t.start) {
+    endTransformUI(t);
+    const p = engine.endEdit();
+    if (p) { engine.applyPatch(p); engine.freePatch(p); }
+    return;
+  }
+  node.smart = { ...node.smart, xf };
+  document.body.classList.add('busy');
+  try {
+    renderSmartPixels(node);
+    await applySmartFilters(node);
+  } catch (err) {
+    flash(err.message);
+  } finally {
+    document.body.classList.remove('busy');
+  }
+  endTransformUI(t);
+  pushCompound(t.label ?? (t.ft.mode === 'warp' ? 'Warp' : t.ft.mode === 'quad' ? t.ft.modeName : 'Free Transform'), engine.endEdit(), t.before, snapshot());
+}
+
+// Layer › Smart Objects › Convert to Smart Object (layers, text, shapes and whole groups).
+async function convertToSmart() {
+  cancelInteractions();
+  const l = activeLayer();
+  if (!l) return;
+  if (l.smart) return flash('This is already a Smart Object');
+  if (isAdjust(l)) return flash("Adjustment layers can't be Smart Objects — group it with the layers it changes and convert the group");
+  if (editingMask()) state.maskEdit = false;
+  let content;
+  if (isGroup(l)) {
+    if (!allLayers(l.children).length) return flash('The group is empty');
+    refreshEffects();
+    const tmp = engine.createLayer();
+    engine.setVisible(l.id, true); engine.setOpacity(l.id, 1); engine.setBlend(l.id, 0);
+    engine.mergeInto(tmp, orderCodes([l]));
+    const b = engine.layerBounds(tmp);
+    content = b ? { ...b, data: engine.readRect(tmp, b.x, b.y, b.w, b.h) } : null;
+    engine.destroyLayer(tmp);
+    syncEngineLayers();
+  } else content = fullContent(l);
+  if (!content) return flash(isGroup(l) ? 'The group is empty' : 'The layer is empty');
+  // the layers themselves are kept inside, so Edit Contents can still change the text, shapes and layers
+  const inner = isGroup(l) ? l.children : [{ ...copyLayer(l), opacity: 1, blend: 0, mask: null, fx: null, off: l.off ?? null }];
+  const docBytes = encodeProject(engine, inner, { ppi: state.ppi, smart: state.smartStore }); // reads the tiles now
+  const box = { x: content.x, y: content.y, w: content.w, h: content.h };
+  const cid = newCid();
+  state.smartStore.set(cid, { w: box.w, h: box.h, data: new Uint8ClampedArray(content.data), doc: await docBytes, docCrop: box, name: l.name });
+  compoundEdit('Convert to Smart Object', () => {
+    let node = l;
+    if (isGroup(l)) {
+      const id = engine.createLayer();
+      node = pixelNode(id, l.name, { visible: l.visible, opacity: l.opacity, blend: l.blend === PASS_THROUGH ? 0 : l.blend, fx: l.fx ? structuredClone(l.fx) : null });
+      if (l.mask?.has) {
+        node.mask = { ...l.mask };
+        engine.setMaskState(id, node.mask);
+        engine.writeMaskRect(id, 0, 0, engine.width, engine.height, engine.readMaskPlane(l.id));
+      }
+      const { list, index } = locate(l.id);
+      list.splice(index, 1, node);
+      state.active = id;
+    }
+    node.text = null;
+    node.shape = null;
+    node.smart = { cid, box, xf: identityXf(box), filters: [] };
+    renderSmartPixels(node);
+  });
+  flash('Converted to a Smart Object — transforms and filters can now be changed any time (double-click its thumbnail to edit the contents)');
+}
+
+async function newSmartViaCopy() {
+  const l = activeLayer();
+  if (!l?.smart) return flash('Select a Smart Object first');
+  const c = smartContents(l), cid = newCid();
+  state.smartStore.set(cid, { ...c, data: new Uint8ClampedArray(c.data) });
+  duplicateLayer();
+  const copy = activeLayer();
+  if (copy?.smart) { copy.smart = { ...copy.smart, cid }; renderLayers(); }
+  flash('A copy with its own contents — editing one no longer changes the other');
+}
+
+function rasterizeSmart() {
+  const l = activeLayer();
+  if (!l?.smart) return flash('Select a Smart Object first');
+  layerEdit('Rasterize Smart Object', () => { activeLayer().smart = null; });
+  flash('The Smart Object is now an ordinary pixel layer');
+}
+
+function toggleSmartFilters() {
+  const l = activeLayer();
+  if (!l?.smart?.filters?.length) return flash('This layer has no Smart Filters');
+  const off = !l.smart.filtersOff;
+  smartEdit(off ? 'Hide Smart Filters' : 'Show Smart Filters', [l.id], (n) => { n.smart = { ...n.smart, filtersOff: off }; });
+}
+
+// Layer › Smart Objects › Replace Contents: a new picture in the same frame (photo slots in templates).
+async function replaceSmartContents() {
+  cancelInteractions();
+  const l = activeLayer();
+  if (!l?.smart) return flash('Select a Smart Object first (or convert a layer: Layer › Smart Objects › Convert)');
+  const file = await api.openFile('image');
+  if (!file) return;
+  let img;
+  try { img = await decodeImage(file.bytes); } catch (err) { return flash(`Couldn't open ${file.name}: ${err.message}`); }
+  const v = await askForm({
+    title: 'Replace Contents', values: { how: 'fill' },
+    build: (box, values) => {
+      box.innerHTML = `<label class="field choice"><span class="lbl">Place it</span><select data-k="how">
+        <option value="fill">Fill the frame (edges may spill over — a mask hides them)</option><option value="fit">Fit inside the frame</option>
+        <option value="same">Same scale as the old contents</option></select></label>
+        <div class="form-note">${escapeHtml(file.name)} · ${img.w} × ${img.h}. The Smart Filters, layer style and mask stay as they are.</div>`;
+      bindValues(box, values);
+    },
+  });
+  if (!v) return;
+  const cid = newCid(), oldCid = l.smart.cid;
+  state.smartStore.set(cid, { w: img.w, h: img.h, data: img.data, doc: null, docCrop: null, name: baseName(file.name) });
+  const ids = allLayers().filter((n) => n.smart?.cid === oldCid).map((n) => n.id);
+  await smartEdit('Replace Contents', ids, (n) => {
+    const r = v.how === 'same' ? resizeContents(n.smart.box, smartXf(n), img.w, img.h) : fitContents(img.w, img.h, n.smart.box, smartXf(n), v.how);
+    n.smart = { ...n.smart, cid, box: r.box, xf: r.xf };
+  });
+  flash(ids.length > 1 ? `Replaced the contents of ${ids.length} linked copies` : 'Contents replaced');
+}
+
+async function exportSmartContents() {
+  const l = activeLayer(), c = smartContents(l);
+  if (!c) return flash('Select a Smart Object first');
+  if (c.doc) {
+    const saved = await api.saveAs(c.doc, `${l.name}.strata`, 'project');
+    if (saved) flash(`Exported ${saved.name}`);
+    return;
+  }
+  const blob = await contentCanvas(c).convertToBlob({ type: 'image/png' });
+  const saved = await api.saveAs(tagPngSrgb(new Uint8Array(await blob.arrayBuffer())), `${l.name}.png`, 'png');
+  if (saved) flash(`Exported ${saved.name}`);
+}
+
+// Double-click a Smart Object: its contents open in their own tab; Ctrl+S there updates it here.
+async function editSmartContents(id) {
+  cancelInteractions();
+  const node = findLayer(id), c = smartContents(node);
+  if (!c) return flash('Select a Smart Object first');
+  const parent = activeDoc, cid = node.smart.cid;
+  const open = docs.find((d) => { const sp = d === activeDoc ? state.smartParent : d.state?.smartParent; return sp && sp.doc === parent && sp.cid === cid; });
+  if (open) return switchDoc(open);
+  await newTab();
+  if (c.doc) {
+    if (!(await openBytes({ name: `${node.name}.strata`, path: null, bytes: c.doc }))) return;
+    if (c.docCrop) deriveDocument('Crop', c.docCrop.w, c.docCrop.h, [1, 0, c.docCrop.x, 0, 1, c.docCrop.y], { keepHidden: true }, (l) => shiftText(l, -c.docCrop.x, -c.docCrop.y));
+  } else {
+    newDocument(c.w, c.h, {
+      name: node.name, background: 'transparent',
+      build: () => { const lid = engine.createLayer(); engine.writePixels(lid, 0, 0, c.w, c.h, c.data); return [pixelNode(lid, 'Contents')]; },
+    });
+  }
+  history.reset();
+  state.docName = `${node.name} (Smart Object)`;
+  state.filePath = null;
+  state.smartParent = { doc: parent, layerId: id, cid };
+  savedEntry = null;
+  renderHistory();
+  updateDirty();
+  renderTabs?.();
+  flash(`Editing the contents of “${node.name}” — press Ctrl+S to update it in ${parent.state?.docName ?? 'the original'}, then close this tab`);
+}
+
+async function saveSmartContents() {
+  cancelInteractions();
+  const sp = state.smartParent, parent = sp.doc;
+  if (!docs.includes(parent)) return flash('The document this Smart Object came from was closed — use File › Save As to keep these contents as a file');
+  viewport.upload(engine.compositeAll());
+  const w = engine.width, h = engine.height, data = engine.outputPixels().slice();
+  const doc = await encodeProject(engine, state.layers, { ...projectOpts(), links: [], subathon: null });
+  const cid = newCid();
+  parent.state.smartStore.set(cid, { w, h, data, doc, docCrop: null, name: state.docName.replace(/ \(Smart Object\)$/, '') });
+  (parent.pendingSmart ??= []).push({ oldCid: sp.cid, cid });
+  sp.cid = cid;
+  savedEntry = history.entries[history.index - 1] ?? null;
+  updateDirty();
+  flash(`Saved — the Smart Object in ${parent.state.docName} updates when you switch back to it`);
+}
+
+// Back in the original tab: bring in contents saved in their own tabs.
+async function applyPendingSmart(d) {
+  const list = d.pendingSmart.splice(0);
+  for (const p of list) {
+    const c = state.smartStore.get(p.cid);
+    const ids = allLayers().filter((n) => n.smart?.cid === p.oldCid).map((n) => n.id);
+    if (!c || !ids.length) continue;
+    await smartEdit('Update Smart Object', ids, (n) => {
+      const r = resizeContents(n.smart.box, smartXf(n), c.w, c.h);
+      n.smart = { ...n.smart, cid: p.cid, box: r.box, xf: r.xf };
+    });
+  }
+  flash('Smart Object updated from its edited contents');
+}
+
+// Smart Filters: added to a Smart Object instead of changing its pixels for good.
+function addSmartFilter(kind, quick = false) {
+  const node = activeLayer();
+  if (quick) {
+    const f = { kind, quick: true, values: { fg: [...state.fg], bg: [...state.bg] }, on: true, name: QUICK_FILTERS[kind].title };
+    return smartEdit(`Smart Filter: ${f.name}`, [node.id], (n) => { n.smart = { ...n.smart, filters: [...n.smart.filters, f] }; });
+  }
+  openSmartFilterDialog(node, kind, null);
+}
+
+function openSmartFilterDialog(node, kind, index) {
+  const def = ADJUSTMENTS[kind];
+  if (!def) return;
+  const before = snapshot(), existing = index != null ? node.smart.filters[index] : null;
+  engine.beginEdit();
+  let chain = Promise.resolve();
+  const preview = (values) => {
+    chain = chain.then(() => renderSmart(node, { index, filter: values ? { kind, values, on: true, name: def.title } : existing })).catch((e) => flash(e.message));
+  };
+  openAdjustment(kind, {
+    engine, layerId: node.id, values: existing?.values, live: preview, onError: flash, titleNote: ' (Smart Filter)',
+    onDone: async (values) => {
+      await chain;
+      const f = { kind, values, on: existing?.on ?? true, name: def.title };
+      const filters = [...node.smart.filters];
+      if (index != null) filters[index] = f; else filters.push(f);
+      node.smart = { ...node.smart, filters };
+      await renderSmart(node);
+      pushCompound(index != null ? `Edit Smart Filter: ${def.title}` : `Smart Filter: ${def.title}`, engine.endEdit(), before, snapshot());
+      lastFilter = def.filter ? { kind } : lastFilter;
+    },
+    onCancel: async () => {
+      await chain;
+      const p = engine.endEdit();
+      if (p) { engine.applyPatch(p); engine.freePatch(p); }
+      viewport.requestDraw();
+    },
+  });
+}
+
+function smartFilterRows(layer, depth) {
+  const li = document.createElement('li');
+  li.className = 'smart-filters' + (layer.smart.filtersOff ? ' off' : '');
+  li.style.paddingLeft = `${34 + depth * 16}px`;
+  li.innerHTML = `<div class="sf-head"><button class="eye" data-sf-all title="Show / hide all Smart Filters">${layer.smart.filtersOff ? ICON_EYE_OFF : ICON_EYE}</button><span>Smart Filters</span></div>` +
+    layer.smart.filters.map((f, i) => `<div class="sf-row${f.on === false ? ' off' : ''}" data-i="${i}"><button class="eye" data-sf-eye title="Show / hide this filter">${f.on === false ? ICON_EYE_OFF : ICON_EYE}</button>
+      <span class="sf-name" title="${f.quick ? 'No settings' : 'Double-click to change the settings'}">${escapeHtml(f.name)}</span><button class="sf-del" data-sf-del title="Delete this filter">✕</button></div>`).join('');
+  li.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (e.target.closest('[data-sf-all]')) return toggleSmartFilters();
+    const row = e.target.closest('[data-i]');
+    if (!row) return;
+    const i = Number(row.dataset.i);
+    if (e.target.closest('[data-sf-eye]')) {
+      return smartEdit('Toggle Smart Filter', [layer.id], (n) => { const fs = n.smart.filters.map((f, k) => (k === i ? { ...f, on: f.on === false } : f)); n.smart = { ...n.smart, filters: fs }; });
+    }
+    if (e.target.closest('[data-sf-del]')) {
+      return smartEdit('Delete Smart Filter', [layer.id], (n) => { n.smart = { ...n.smart, filters: n.smart.filters.filter((_, k) => k !== i) }; });
+    }
+  });
+  li.addEventListener('dblclick', (e) => {
+    const row = e.target.closest('[data-i]');
+    if (!row) return;
+    const f = layer.smart.filters[Number(row.dataset.i)];
+    if (f.quick) return flash(`${f.name} has no settings`);
+    setActive(layer.id, false);
+    openSmartFilterDialog(findLayer(layer.id), f.kind, Number(row.dataset.i));
+  });
+  return li;
+}
+
+// PSD export helpers: pixels outside the canvas, and Smart Object contents as linked PNGs.
+async function psdExtras() {
+  const pngs = new Map();
+  for (const l of allLayers()) {
+    const c = smartContents(l);
+    if (!c || pngs.has(l.smart.cid)) continue;
+    const blob = await contentCanvas(c).convertToBlob({ type: 'image/png' });
+    pngs.set(l.smart.cid, new Uint8Array(await blob.arrayBuffer()));
+  }
+  const uuid = new Map();
+  return {
+    content: (l) => (l.off ? fullContent(l) : null),
+    smart: (l) => {
+      const c = smartContents(l), png = c && pngs.get(l.smart.cid);
+      if (!png) return null;
+      if (!uuid.has(l.smart.cid)) uuid.set(l.smart.cid, /^[0-9a-f-]{36}$/.test(l.smart.cid) ? l.smart.cid : crypto.randomUUID());
+      return { id: uuid.get(l.smart.cid), png, w: c.w, h: c.h, corners: xfCorners(smartXf(l), l.smart.box) };
+    },
+  };
+}
+
+// ---- Artboards ----
+// An artboard is a top-level group with `artboard: { x, y, w, h, bg }`: its mask is the board's
+// rectangle (so nothing spills onto the next one) and its bottom layer is the board's background.
+
+const artboardList = () => state.layers.filter((l) => isGroup(l) && l.artboard);
+const artboardOf = (id) => artboardList().find((a) => a.id === id || contains(a, id)) ?? null;
+
+function buildArtboard(rect, name, bg) {
+  const gid = engine.createLayer();
+  const mask = { has: true, on: true, fill: 0 };
+  engine.setMaskState(gid, mask);
+  engine.writeMaskRect(gid, rect.x, rect.y, rect.w, rect.h, new Uint8Array(rect.w * rect.h).fill(255));
+  const children = [];
+  if (bg && bg !== 'transparent') {
+    const id = engine.createLayer();
+    const px = new Uint8ClampedArray(rect.w * rect.h * 4);
+    for (let i = 0; i < px.length; i += 4) { px[i] = bg[0]; px[i + 1] = bg[1]; px[i + 2] = bg[2]; px[i + 3] = 255; }
+    engine.writePixels(id, rect.x, rect.y, rect.w, rect.h, px);
+    children.push(pixelNode(id, 'Background', { abBg: true }));
+  }
+  return { id: gid, kind: 'group', name, visible: true, opacity: 1, blend: PASS_THROUGH, mask, text: null, fx: null, children, collapsed: false, artboard: { ...rect, bg: bg ?? 'transparent' } };
+}
+
+// The first artboard: the whole current canvas, with all of its layers.
+function canvasToArtboard() {
+  layerEdit('Convert Canvas to Artboard', () => {
+    const W = engine.width, H = engine.height;
+    const g = buildArtboard({ x: 0, y: 0, w: W, h: H }, 'Artboard 1', 'transparent');
+    g.children = state.layers;
+    state.layers = [g];
+  });
+}
+
+const BG_CHOICES = [['white', 'White', [255, 255, 255]], ['black', 'Black', [0, 0, 0]], ['transparent', 'Transparent', 'transparent'], ['fg', 'Foreground color', null]];
+
+async function newArtboardDialog() {
+  cancelInteractions();
+  const boards = artboardList(), cur = artboardOf(state.active) ?? boards[0] ?? (state.layers.length ? { id: null, name: 'the current canvas' } : null);
+  const v = await askForm({
+    title: 'New Artboard',
+    values: { preset: 'short', w: 1080, h: 1920, name: '', bg: 'white', copy: cur ? 1 : 0, how: 'fit' },
+    build: (box, values) => {
+      box.innerHTML = `<label class="field choice"><span class="lbl">Size</span><select data-k="preset">${ARTBOARD_PRESETS.map(([id, n, w, h]) => `<option value="${id}">${n} — ${w} × ${h}</option>`).join('')}<option value="custom">Custom…</option></select></label>
+        <label class="field choice"><span class="lbl">Width × Height</span><span><input type="number" data-k="w" min="16" max="8000" style="width:80px"> × <input type="number" data-k="h" min="16" max="8000" style="width:80px"> px</span></label>
+        <label class="field choice"><span class="lbl">Name</span><input type="text" data-k="name" maxlength="60" placeholder="(the size's name)"></label>
+        <label class="field choice"><span class="lbl">Background</span><select data-k="bg">${BG_CHOICES.map(([id, n]) => `<option value="${id}">${n}</option>`).join('')}</select></label>
+        ${cur ? `<label class="check"><input type="checkbox" data-k="copy"> <span>Copy the design from ${cur.id == null ? '' : '“'}${escapeHtml(cur.name)}${cur.id == null ? '' : '”'}</span></label>
+        <label class="field choice" data-how><span class="lbl">Fit it</span><select data-k="how"><option value="fit">Fit — show everything</option><option value="fill">Fill — cover the new size</option><option value="width">Same width</option><option value="keep">Same pixel size</option></select></label>` : ''}
+        <div class="form-note">${boards.length ? 'Goes to the right of the other artboards.' : 'Your current canvas becomes the first artboard and the new one goes to its right.'} Export each one at once with File › Export As. Text, shapes and Smart Objects stay sharp when a design is copied to a new size.</div>`;
+      const sync = () => {
+        const p = ARTBOARD_PRESETS.find((x) => x[0] === values.preset);
+        if (p) { values.w = p[2]; values.h = p[3]; box.querySelector('[data-k="w"]').value = p[2]; box.querySelector('[data-k="h"]').value = p[3]; }
+        const how = box.querySelector('[data-how]');
+        if (how) how.hidden = !values.copy;
+      };
+      bindValues(box, values, (k) => { if (k === 'w' || k === 'h') { values.preset = 'custom'; box.querySelector('[data-k="preset"]').value = 'custom'; } else sync(); });
+      sync();
+    },
+  });
+  if (!v) return;
+  const w = Math.max(16, Math.min(8000, Math.round(Number(v.w) || 0))), h = Math.max(16, Math.min(8000, Math.round(Number(v.h) || 0)));
+  const preset = ARTBOARD_PRESETS.find((x) => x[0] === v.preset);
+  const name = (v.name || '').trim() || (preset ? preset[1] : `Artboard ${w} × ${h}`);
+  const bgDef = BG_CHOICES.find((b) => b[0] === v.bg);
+  const bg = v.bg === 'fg' ? [...state.fg] : bgDef?.[2] ?? 'transparent';
+  if (!artboardList().length) canvasToArtboard();
+  const fromId = cur?.id ?? artboardList()[0]?.id;
+  const spot = nextArtboardSpot(artboardList().map((a) => a.artboard));
+  const rect = { x: spot.x, y: spot.y, w, h };
+  const need = canvasFor([...artboardList().map((a) => a.artboard), rect], engine.width, engine.height);
+  if (need.w * need.h > 16384 * 16384 / 2 || need.w > 16384 || need.h > 16384) return flash('That would make the canvas too big — delete or shrink an artboard first');
+  if (need.w > engine.width || need.h > engine.height) deriveDocument('Make Room for Artboard', need.w, need.h, [1, 0, 0, 0, 1, 0], { keepHidden: true });
+  const from = v.copy && cur ? findLayer(fromId) : null;
+  const before = snapshot();
+  engine.beginEdit();
+  let g;
+  try {
+    g = buildArtboard(rect, name, bg);
+    state.layers.push(g);
+    if (from) await copyDesign(from, g, fitArtboard(from.artboard, rect, v.how));
+    state.active = g.children.at(-1)?.id ?? g.id;
+  } catch (err) {
+    flash(err.message);
+  }
+  pushCompound('New Artboard', engine.endEdit(), before, snapshot());
+  viewport.fit?.();
+  viewport.requestDraw();
+  flash(`${name} (${w} × ${h}) added${from ? ` with the design from ${from.name}` : ''} — File › Export As saves every artboard at once`);
+}
+
+// Copies of `from`'s layers (not its background) into artboard `to`, mapped through F.
+async function copyDesign(from, to, F) {
+  const inv = (() => { const k = F[0]; return [1 / k, 0, -F[4] / k, 0, 1 / k, -F[5] / k]; })(); // F is scale + move
+  const smarts = [];
+  const xform = (n) => {
+    if (n.mask?.has) engine.transformMask(n.id, inv);
+    if (isGroup(n)) { n.children.forEach(xform); return; }
+    if (isAdjust(n)) return;
+    if (n.smart) { n.smart = { ...n.smart, xf: xfThrough(smartXf(n), n.smart.box, F) }; renderSmartPixels(n); smarts.push(n); return; }
+    if (n.text) {
+      const [x, y] = applyAffine(F, n.text.x, n.text.y);
+      n.text = { ...n.text, x, y, size: Math.max(1, n.text.size * F[0]), ...(n.text.onPath ? { onPath: { ...n.text.onPath, pts: n.text.onPath.pts.map(([px, py]) => applyAffine(F, px, py)) } } : {}), ...(n.text.extrude ? { extrude: { ...n.text.extrude, depth: n.text.extrude.depth * F[0] } } : {}) };
+      drawTextLayer(n.id, n.text);
+      n.off = null;
+      return;
+    }
+    if (n.shape) {
+      n.shape = { ...n.shape, path: mapPath(n.shape.path, (x, y) => applyAffine(F, x, y)), stroke: n.shape.stroke ? { ...n.shape.stroke, width: n.shape.stroke.width * F[0] } : null };
+      drawShapeLayer(n.id, n.shape);
+      return;
+    }
+    const img = fullContent(n);
+    const out = img && renderAffine(img, F);
+    const empty = engine.createLayer();
+    engine.takeTiles(n.id, empty);
+    engine.destroyLayer(empty);
+    const inside = clipToCanvas(out, engine.width, engine.height);
+    if (inside) engine.writePixels(n.id, inside.x, inside.y, inside.w, inside.h, inside.data);
+    n.off = out ? trimOff(out, engine.width, engine.height) : null;
+  };
+  for (const child of from.children) {
+    if (child.abBg) continue;
+    const copy = duplicateNode(child, false);
+    xform(copy);
+    to.children.push(copy);
+  }
+  for (const n of smarts) await applySmartFilters(n);
+}
+
+async function artboardOptions() {
+  const a = artboardOf(state.active);
+  if (!a) return flash('Select an artboard (or a layer on one) first — Layer › New Artboard makes one');
+  const bgNode = a.children.find((c) => c.abBg);
+  const cur = a.artboard.bg;
+  const v = await askForm({
+    title: 'Artboard Options',
+    values: { name: a.name, bg: cur === 'transparent' ? 'transparent' : '#' + cur.map((x) => x.toString(16).padStart(2, '0')).join('') },
+    build: (box, values) => {
+      box.innerHTML = `<label class="field choice"><span class="lbl">Name</span><input type="text" data-k="name" maxlength="60"></label>
+        <label class="field choice"><span class="lbl">Background</span><span><input type="color" data-bgc> <label class="check" style="display:inline-flex"><input type="checkbox" data-bgt> <span>Transparent</span></label></span></label>
+        <div class="form-note">${a.artboard.w} × ${a.artboard.h} px at ${a.artboard.x}, ${a.artboard.y}.</div>`;
+      const c = box.querySelector('[data-bgc]'), t = box.querySelector('[data-bgt]');
+      c.value = values.bg === 'transparent' ? '#ffffff' : values.bg; t.checked = values.bg === 'transparent';
+      c.addEventListener('input', () => { values.bg = c.value; t.checked = false; });
+      t.addEventListener('change', () => { values.bg = t.checked ? 'transparent' : c.value; });
+      bindValues(box, values);
+    },
+  });
+  if (!v) return;
+  const bg = v.bg === 'transparent' ? 'transparent' : rgbHex(v.bg);
+  compoundEdit('Artboard Options', () => {
+    const g = findLayer(a.id);
+    g.name = (v.name || '').trim() || g.name;
+    g.artboard = { ...g.artboard, bg };
+    const r = g.artboard;
+    if (bgNode) { const i = g.children.findIndex((c) => c.id === bgNode.id); if (i >= 0) g.children.splice(i, 1); }
+    if (bg !== 'transparent') {
+      const id = engine.createLayer(), px = new Uint8ClampedArray(r.w * r.h * 4);
+      for (let i = 0; i < px.length; i += 4) { px[i] = bg[0]; px[i + 1] = bg[1]; px[i + 2] = bg[2]; px[i + 3] = 255; }
+      engine.writePixels(id, r.x, r.y, r.w, r.h, px);
+      g.children.unshift(pixelNode(id, 'Background', { abBg: true }));
+    }
+  });
+}
+
+// Names and sizes above each artboard; click one to select it.
+function drawArtboardLabels(ctx) {
+  const boards = artboardList();
+  if (!boards.length) return;
+  const act = artboardOf(state.active);
+  ctx.save();
+  ctx.font = '12px system-ui, Segoe UI, sans-serif';
+  ctx.textBaseline = 'bottom';
+  for (const a of boards) {
+    const r = a.artboard, p = viewport.toScreen(r.x, r.y), q = viewport.toScreen(r.x + r.w, r.y + r.h);
+    ctx.fillStyle = a === act ? '#9cc2ff' : '#a8a8b3';
+    ctx.fillText(`${a.name}  ${r.w} × ${r.h}`, p.x, p.y - 5);
+    if (a === act) { ctx.strokeStyle = 'rgba(80,140,255,.7)'; ctx.lineWidth = 1; ctx.strokeRect(Math.round(p.x) - 0.5, Math.round(p.y) - 0.5, Math.round(q.x - p.x) + 1, Math.round(q.y - p.y) + 1); }
+  }
+  ctx.restore();
+}
+
+function artboardLabelAt(e) {
+  for (const a of artboardList()) {
+    const r = a.artboard, p = viewport.toScreen(r.x, r.y);
+    const rect = viewport.canvas.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const w = Math.max(80, (a.name.length + 12) * 7);
+    if (x >= p.x && x <= p.x + w && y >= p.y - 20 && y <= p.y - 2) return a;
+  }
+  return null;
+}
+
+// ---- File › Export As (and Export as PDF) ----
+
+let lastExport = { fmt: 'png', quality: 85, scale: 100, what: 'auto', matte: '#ffffff', chosen: null };
+let avifOk = null;
+async function canEncode(type) {
+  try { const b = await new OffscreenCanvas(2, 2).convertToBlob({ type, quality: 0.5 }); return b.type === type; } catch { return false; }
+}
+
+// What can be exported: the whole canvas, or each artboard.
+function exportItems() {
+  const boards = artboardList();
+  const items = boards.map((a) => ({ id: a.id, name: a.name, rect: { ...a.artboard } }));
+  return { boards: items, doc: { id: 'doc', name: state.docName, rect: { x: 0, y: 0, w: engine.width, h: engine.height } } };
+}
+
+// One item as an image file. Composite pixels are cropped, scaled and encoded.
+async function encodeExport(rect, { fmt, quality, scale, matte }) {
+  viewport.upload(engine.compositeAll());
+  const src = new OffscreenCanvas(rect.w, rect.h), W = engine.width, out = engine.outputPixels();
+  const img = new ImageData(rect.w, rect.h);
+  for (let y = 0; y < rect.h; y++) {
+    const sy = rect.y + y;
+    if (sy < 0 || sy >= engine.height) continue;
+    const x0 = Math.max(0, rect.x), x1 = Math.min(W, rect.x + rect.w);
+    if (x1 > x0) img.data.set(out.subarray((sy * W + x0) * 4, (sy * W + x1) * 4), (y * rect.w + (x0 - rect.x)) * 4);
+  }
+  src.getContext('2d').putImageData(img, 0, 0);
+  const k = scale / 100, w = Math.max(1, Math.round(rect.w * k)), h = Math.max(1, Math.round(rect.h * k));
+  let cur = src, cw = rect.w, ch = rect.h;
+  while (cw / 2 >= w && ch / 2 >= h) { // halve in steps so big shrinks stay smooth
+    const n = new OffscreenCanvas(Math.round(cw / 2), Math.round(ch / 2)), g = n.getContext('2d');
+    g.imageSmoothingQuality = 'high'; g.drawImage(cur, 0, 0, n.width, n.height);
+    cur = n; cw = n.width; ch = n.height;
+  }
+  const dst = new OffscreenCanvas(w, h), g = dst.getContext('2d');
+  const def = EXPORT_FORMATS.find((f) => f[0] === fmt);
+  if (fmt === 'jpeg') { g.fillStyle = matte; g.fillRect(0, 0, w, h); }
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(cur, 0, 0, w, h);
+  const blob = await dst.convertToBlob({ type: def[2], quality: def[3] ? quality / 100 : undefined });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  return { bytes: fmt === 'png' ? tagPngSrgb(bytes) : bytes, w, h };
+}
+
+async function exportAsDialog() {
+  cancelInteractions();
+  avifOk ??= await canEncode('image/avif');
+  const { boards, doc } = exportItems();
+  const start = { ...lastExport, what: lastExport.what === 'auto' ? (boards.length ? 'boards' : 'doc') : boards.length ? lastExport.what : 'doc' };
+  const chosen = new Set(lastExport.chosen?.filter((id) => boards.some((b) => b.id === id)) ?? boards.map((b) => b.id));
+  if (!chosen.size) boards.forEach((b) => chosen.add(b.id));
+  let previewTimer = 0, previewSeq = 0;
+  const v = await askForm({
+    title: 'Export As',
+    okLabel: 'Export',
+    values: start,
+    build: (box, values) => {
+      box.innerHTML = `<div class="ex-dlg"><div class="ex-side">
+          <div class="cr-row"><span>Format</span><select data-k="fmt">${EXPORT_FORMATS.map(([id, n]) => `<option value="${id}" ${id === 'avif' && !avifOk ? 'disabled' : ''}>${n}${id === 'avif' && !avifOk ? ' (not available)' : ''}</option>`).join('')}</select></div>
+          <div class="cr-row" data-q><span>Quality</span><input type="range" min="1" max="100" data-k="quality"><b data-qv></b></div>
+          <div class="cr-row" data-m><span>Matte</span><input type="color" data-k="matte"><i class="hint-i">JPG has no transparency</i></div>
+          <div class="cr-row"><span>Scale</span><select data-k="scale">${[25, 33, 50, 66, 75, 100, 150, 200, 300, 400].map((p) => `<option value="${p}">${p}%</option>`).join('')}</select></div>
+          ${boards.length ? `<div class="cr-row"><span>Export</span><select data-k="what"><option value="boards">Artboards</option><option value="doc">Whole canvas</option></select></div>
+          <div class="ex-boards">${boards.map((b) => `<label class="check"><input type="checkbox" data-b="${b.id}" ${chosen.has(b.id) ? 'checked' : ''}> <span>${escapeHtml(b.name)} <i>${b.rect.w} × ${b.rect.h}</i></span></label>`).join('')}</div>` : ''}
+          <div class="form-note" data-sum></div>
+        </div><div class="ex-prev"><canvas width="360" height="240"></canvas><div class="form-note" data-size>…</div></div></div>`;
+      const cv = box.querySelector('canvas'), sizeEl = box.querySelector('[data-size]'), sum = box.querySelector('[data-sum]');
+      const items = () => (values.what === 'boards' && boards.length ? boards.filter((b) => chosen.has(b.id)) : [doc]);
+      const refresh = () => {
+        const def = EXPORT_FORMATS.find((f) => f[0] === values.fmt);
+        box.querySelector('[data-q]').hidden = !def[3];
+        box.querySelector('[data-m]').hidden = values.fmt !== 'jpeg';
+        box.querySelector('[data-qv]').textContent = values.quality;
+        const exb = box.querySelector('.ex-boards');
+        if (exb) exb.hidden = values.what !== 'boards';
+        const list = items();
+        sum.textContent = list.length ? `${list.length} file${list.length === 1 ? '' : 's'}: ${list.slice(0, 3).map((i) => `${Math.round(i.rect.w * values.scale / 100)} × ${Math.round(i.rect.h * values.scale / 100)}`).join(', ')}${list.length > 3 ? '…' : ''}` : 'Pick at least one artboard';
+        clearTimeout(previewTimer);
+        previewTimer = setTimeout(async () => {
+          const first = list[0], seq = ++previewSeq;
+          if (!first) return;
+          sizeEl.textContent = 'Working out the file size…';
+          const r = await encodeExport(first.rect, values).catch(() => null);
+          if (!r || seq !== previewSeq) return;
+          const bmp = await createImageBitmap(new Blob([r.bytes]));
+          const k = Math.min(360 / bmp.width, 240 / bmp.height, 1);
+          cv.width = Math.max(1, Math.round(bmp.width * k)); cv.height = Math.max(1, Math.round(bmp.height * k));
+          const g = cv.getContext('2d'); g.clearRect(0, 0, cv.width, cv.height); g.imageSmoothingQuality = 'high'; g.drawImage(bmp, 0, 0, cv.width, cv.height);
+          sizeEl.textContent = `${first.name}: ${r.w} × ${r.h} · ${fmtBytes(r.bytes.length)}${list.length > 1 ? ` (+${list.length - 1} more)` : ''}`;
+        }, 250);
+      };
+      bindValues(box, values, refresh);
+      box.querySelectorAll('[data-b]').forEach((c) => c.addEventListener('change', () => { if (c.checked) chosen.add(Number(c.dataset.b)); else chosen.delete(Number(c.dataset.b)); refresh(); }));
+      refresh();
+    },
+  });
+  clearTimeout(previewTimer);
+  previewSeq++;
+  if (!v) return;
+  v.scale = Number(v.scale); v.quality = Number(v.quality);
+  lastExport = { ...v, chosen: [...chosen] };
+  const list = v.what === 'boards' && boards.length ? boards.filter((b) => chosen.has(b.id)) : [doc];
+  if (!list.length) return flash('Nothing to export — tick at least one artboard');
+  const ext = extFor(v.fmt), names = exportNames(list, ext);
+  document.body.classList.add('busy');
+  try {
+    const files = [];
+    for (let i = 0; i < list.length; i++) files.push({ name: names[i], bytes: (await encodeExport(list[i].rect, v)).bytes });
+    if (files.length === 1) {
+      const saved = await api.saveAs(files[0].bytes, files[0].name, v.fmt === 'jpeg' ? 'jpeg' : v.fmt);
+      if (saved) flash(`Exported ${saved.name} (${fmtBytes(files[0].bytes.length)})`);
+    } else if (api.saveMany) {
+      const r = await api.saveMany(files);
+      if (r) flash(`Exported ${r.count} files to ${r.folder}`);
+    } else {
+      for (const f of files) await api.saveAs(f.bytes, f.name, v.fmt);
+    }
+  } catch (err) {
+    flash(`Couldn't export: ${err.message}`);
+  } finally {
+    document.body.classList.remove('busy');
+  }
+}
+
+async function exportPdfDialog() {
+  cancelInteractions();
+  const { boards, doc } = exportItems();
+  const v = await askForm({
+    title: 'Export as PDF',
+    okLabel: 'Export',
+    values: { what: boards.length ? 'boards' : 'doc', quality: 90 },
+    build: (box, values) => {
+      box.innerHTML = `${boards.length ? `<label class="field choice"><span class="lbl">Pages</span><select data-k="what"><option value="boards">One page per artboard (${boards.length})</option><option value="doc">The whole canvas on one page</option></select></label>` : ''}
+        <label class="field choice"><span class="lbl">Image quality</span><input type="range" min="40" max="100" data-k="quality"></label>
+        <div class="form-note">Pages are sized from the document resolution (${state.ppi} ppi — Image › Image Size changes it): ${(doc.rect.w / state.ppi).toFixed(2)} × ${(doc.rect.h / state.ppi).toFixed(2)} in for the canvas. Transparent areas print as white.</div>`;
+      bindValues(box, values);
+    },
+  });
+  if (!v) return;
+  const list = v.what === 'boards' && boards.length ? boards : [doc];
+  document.body.classList.add('busy');
+  try {
+    const pages = [];
+    for (const it of list) {
+      const r = await encodeExport(it.rect, { fmt: 'jpeg', quality: Number(v.quality), scale: 100, matte: '#ffffff' });
+      pages.push({ jpeg: r.bytes, w: r.w, h: r.h, ptW: (it.rect.w * 72) / state.ppi, ptH: (it.rect.h * 72) / state.ppi });
+    }
+    const bytes = buildPdf(pages, { title: state.docName });
+    const saved = await api.saveAs(bytes, `${state.docName}.pdf`, 'pdf');
+    if (saved) flash(`Exported ${saved.name} — ${pages.length} page${pages.length === 1 ? '' : 's'}, ${fmtBytes(bytes.length)}`);
+  } catch (err) {
+    flash(`Couldn't export the PDF: ${err.message}`);
+  } finally {
+    document.body.classList.remove('busy');
+  }
+}
+
+// ---- Type: font picker, Type panel (Character + Paragraph), warp, type on a path ----
+
+let systemFonts = null;
+async function allFonts() {
+  if (!systemFonts) {
+    systemFonts = [];
+    try {
+      if (window.queryLocalFonts) {
+        const list = await window.queryLocalFonts();
+        systemFonts = [...new Set(list.map((f) => f.family))].sort((a, b) => a.localeCompare(b));
+      }
+    } catch { /* not allowed here: the built-in list is used */ }
+  }
+  return [...new Set([...FONTS.filter((f) => f !== 'system-ui'), ...systemFonts])];
+}
+
+async function openFontPicker(anchor, onPick) {
+  document.querySelector('.font-picker')?.remove();
+  const fonts = await allFonts();
+  const cur = currentTextProps().font;
+  const pop = document.createElement('div');
+  pop.className = 'font-picker';
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = `${Math.min(r.left, innerWidth - 330)}px`;
+  pop.style.top = `${Math.max(8, Math.min(r.bottom + 4, innerHeight - 470))}px`;
+  pop.innerHTML = `<input type="search" placeholder="Search ${fonts.length} fonts" data-fq><div class="fp-list"></div><div class="fp-note">★ adds a favorite · Sample:<input type="text" data-fs value="${escapeHtml(prefs.fontSample ?? 'The quick brown fox')}" maxlength="40"></div>`;
+  const list = pop.querySelector('.fp-list');
+  const draw = () => {
+    const q = pop.querySelector('[data-fq]').value.trim().toLowerCase();
+    const favs = (prefs.fontFavs ?? []).filter((f) => fonts.includes(f) || FONTS.includes(f));
+    const recent = (prefs.fontRecent ?? []).filter((f) => !favs.includes(f)).slice(0, 5);
+    const sample = escapeHtml(pop.querySelector('[data-fs]').value || 'Aa');
+    const row = (f) => `<div class="fp-row${f === cur ? ' on' : ''}" data-f="${escapeHtml(f)}"><button class="fp-star${favs.includes(f) ? ' on' : ''}" data-star title="Favorite">★</button>
+      <span class="fp-name">${escapeHtml(f)}</span><span class="fp-sample" style="font-family:'${escapeHtml(f).replace(/'/g, '')}', system-ui">${sample}</span></div>`;
+    const match = (f) => !q || f.toLowerCase().includes(q);
+    let html = '';
+    if (!q && favs.length) html += `<div class="fp-sec">Favorites</div>${favs.map(row).join('')}`;
+    if (!q && recent.length) html += `<div class="fp-sec">Recent</div>${recent.map(row).join('')}`;
+    const rest = fonts.filter(match);
+    html += `<div class="fp-sec">${q ? `${rest.length} match${rest.length === 1 ? '' : 'es'}` : 'All fonts'}</div>${rest.slice(0, 600).map(row).join('')}`;
+    if (!systemFonts?.length && !q) html += '<div class="fp-sec">Only the common fonts are listed — fonts you install can be typed into the search box</div>';
+    if (q && !rest.length) html += `<div class="fp-row" data-f="${escapeHtml(pop.querySelector('[data-fq]').value.trim())}"><span class="fp-name">Use “${escapeHtml(pop.querySelector('[data-fq]').value.trim())}”</span></div>`;
+    list.innerHTML = html;
+  };
+  pop.addEventListener('input', (e) => { if (e.target.dataset.fs !== undefined) { prefs.fontSample = e.target.value; savePrefs(); } draw(); });
+  pop.addEventListener('click', (e) => {
+    const rowEl = e.target.closest('[data-f]');
+    if (!rowEl) return;
+    const f = rowEl.dataset.f;
+    if (e.target.closest('[data-star]')) {
+      const favs = new Set(prefs.fontFavs ?? []);
+      if (favs.has(f)) favs.delete(f); else favs.add(f);
+      prefs.fontFavs = [...favs];
+      savePrefs();
+      return draw();
+    }
+    prefs.fontRecent = [f, ...(prefs.fontRecent ?? []).filter((x) => x !== f)].slice(0, 8);
+    savePrefs();
+    pop.remove();
+    onPick(f);
+  });
+  pop.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') pop.remove();
+    if (e.key === 'Enter') { const first = list.querySelector('[data-f]:not(.fp-sec)'); if (first) first.click(); }
+  });
+  document.body.append(pop);
+  draw();
+  pop.querySelector('[data-fq]').focus();
+  setTimeout(() => document.addEventListener('pointerdown', function close(e) {
+    if (pop.contains(e.target)) return;
+    pop.remove();
+    document.removeEventListener('pointerdown', close, true);
+  }, true));
+}
+
+// The Type tab: Character and Paragraph settings, text styles, warp and type on a path.
+let typePanelTimer = 0;
+function renderTypePanel() {
+  const box = $('#type-panel');
+  if (!box || box.closest('.tab-pane')?.hidden) return;
+  clearTimeout(typePanelTimer);
+  typePanelTimer = setTimeout(() => drawTypePanel(box), 30);
+}
+
+function drawTypePanel(box) {
+  const l = activeLayer(), t = currentTextProps(), on = !!(textEdit || l?.text);
+  const tog = (k, label, title) => `<button class="tbtn ${t[k] ? 'on' : ''}" data-tp-toggle="${k}" title="${title}">${label}</button>`;
+  const warp = t.warp ?? { style: 'none', bend: 50 };
+  box.innerHTML = `<div class="tp-note">${on ? `Editing <b>${escapeHtml(l?.name ?? 'new text')}</b>` : 'Settings for new text — select a text layer to change it'}</div>
+    <div class="tp-sec">Character</div>
+    <button class="btn font-pick wide" data-tp-font style="font-family:'${escapeHtml(t.font)}', system-ui">${escapeHtml(t.font)} ▾</button>
+    <div class="tp-grid">
+      <label title="Size">Size <input type="number" data-tp="size" min="1" max="2000" value="${t.size}"></label>
+      <label title="Line spacing, % of the size">Leading <input type="number" data-tp="leading" min="50" max="400" value="${t.leading ?? 120}">%</label>
+      <label title="Letter spacing (1/1000 em)">Tracking <input type="number" data-tp="tracking" min="-200" max="1000" step="10" value="${t.tracking ?? 0}"></label>
+      <label title="Text color">Color <input type="color" data-tp-color value="${hex(t.color)}"></label>
+    </div>
+    <div class="tp-row">${tog('bold', '<b>B</b>', 'Bold')}${tog('italic', '<i>I</i>', 'Italic')}${tog('underline', '<u>U</u>', 'Underline')}${tog('strike', '<s>S</s>', 'Strikethrough')}${tog('caps', 'TT', 'All caps')}</div>
+    <div class="tp-sec">Paragraph</div>
+    <div class="tp-row">${['left', 'center', 'right'].map((a) => `<button class="tbtn ${t.align === a ? 'on' : ''}" data-tp-align="${a}" title="Align ${a}">${a[0].toUpperCase() + a.slice(1)}</button>`).join('')}</div>
+    <div class="tp-sec">Fill</div>
+    <div class="tp-row"><select data-tp-fill><option value="flat">Color</option><option value="gradient" ${t.fill?.type === 'gradient' ? 'selected' : ''}>Gradient</option></select>
+      ${t.fill?.type === 'gradient' ? `<input type="color" data-tp-g="c0" value="${hex(t.fill.c0)}"><input type="color" data-tp-g="c1" value="${hex(t.fill.c1)}"><input type="number" data-tp-gangle value="${t.fill.angle ?? 90}" min="-180" max="180" style="width:56px" title="Angle">°` : ''}</div>
+    <div class="tp-row"><label class="check"><input type="checkbox" data-tp-ex ${t.extrude?.depth > 0 ? 'checked' : ''}> <span>3D block</span></label>
+      ${t.extrude?.depth > 0 ? `<input type="number" data-tp-exd value="${Math.round(t.extrude.depth)}" min="1" max="200" style="width:56px" title="Depth (px)"> px <input type="number" data-tp-exa value="${t.extrude.angle ?? 45}" min="-180" max="180" style="width:56px" title="Direction">° <input type="color" data-tp-exc value="${hex(t.extrude.color ?? [80, 20, 20])}">` : ''}</div>
+    <div class="tp-sec">Text styles</div>
+    <div class="tp-styles">${TEXT_STYLES.map((st) => `<button class="tp-style" data-tp-style="${st.id}" title="${st.name}"><canvas width="96" height="40"></canvas><span>${st.name}</span></button>`).join('')}</div>
+    <div class="tp-sec">Warp</div>
+    <div class="tp-row"><select data-tp-warp>${TEXT_WARPS.map(([id, n]) => `<option value="${id}" ${warp.style === id ? 'selected' : ''}>${n}</option>`).join('')}</select>
+      <input type="range" min="-100" max="100" value="${warp.bend ?? 50}" data-tp-bend ${warp.style === 'none' ? 'disabled' : ''} title="Bend"><b>${warp.style === 'none' ? '' : `${warp.bend}%`}</b></div>
+    <div class="tp-sec">Path</div>
+    <div class="tp-row">${t.onPath ? `<span class="tp-note">On a path</span><input type="range" min="-500" max="500" value="${t.onPath.offset ?? 0}" data-tp-offset title="Slide along the path"><button class="btn" data-tp-offpath>Remove from path</button>`
+      : `<button class="btn" data-tp-onpath title="Uses the selected path in the Paths tab, or the active shape layer">Put text on path</button>`}</div>`;
+  // previews for styles
+  box.querySelectorAll('[data-tp-style]').forEach((b) => drawStylePreview(b.querySelector('canvas'), TEXT_STYLES.find((x) => x.id === b.dataset.tpStyle), t.font));
+  const set = (patch, label) => setTextProps(patch, { fromPanel: true, label });
+  box.querySelector('[data-tp-font]').addEventListener('click', (e) => openFontPicker(e.currentTarget, (f) => set({ font: f }, 'Font')));
+  box.querySelectorAll('[data-tp]').forEach((i) => i.addEventListener('change', () => { const v = Number(i.value); if (Number.isFinite(v)) set({ [i.dataset.tp]: v }); }));
+  box.querySelector('[data-tp-color]').addEventListener('change', (e) => set({ color: fromHex(e.target.value) }, 'Text Color'));
+  box.querySelectorAll('[data-tp-toggle]').forEach((b) => b.addEventListener('click', () => set({ [b.dataset.tpToggle]: !currentTextProps()[b.dataset.tpToggle] })));
+  box.querySelectorAll('[data-tp-align]').forEach((b) => b.addEventListener('click', () => set({ align: b.dataset.tpAlign })));
+  box.querySelector('[data-tp-fill]').addEventListener('change', (e) => set({ fill: e.target.value === 'gradient' ? { type: 'gradient', c0: [255, 243, 92], c1: [227, 0, 27], angle: 90 } : null }, 'Text Fill'));
+  box.querySelectorAll('[data-tp-g]').forEach((i) => i.addEventListener('change', () => set({ fill: { ...currentTextProps().fill, [i.dataset.tpG]: fromHex(i.value) } }, 'Text Fill')));
+  box.querySelector('[data-tp-gangle]')?.addEventListener('change', (e) => set({ fill: { ...currentTextProps().fill, angle: Number(e.target.value) || 0 } }, 'Text Fill'));
+  box.querySelector('[data-tp-ex]').addEventListener('change', (e) => set({ extrude: e.target.checked ? { depth: Math.max(4, Math.round(t.size / 8)), angle: 45, color: t.color.map((v) => Math.round(v * 0.4)) } : null }, '3D Block'));
+  const ex = (k, v) => set({ extrude: { ...currentTextProps().extrude, [k]: v } }, '3D Block');
+  box.querySelector('[data-tp-exd]')?.addEventListener('change', (e) => ex('depth', Math.max(1, Number(e.target.value) || 1)));
+  box.querySelector('[data-tp-exa]')?.addEventListener('change', (e) => ex('angle', Number(e.target.value) || 0));
+  box.querySelector('[data-tp-exc]')?.addEventListener('change', (e) => ex('color', fromHex(e.target.value)));
+  box.querySelectorAll('[data-tp-style]').forEach((b) => b.addEventListener('click', () => applyTextStyle(b.dataset.tpStyle)));
+  box.querySelector('[data-tp-warp]').addEventListener('change', (e) => set({ warp: e.target.value === 'none' ? null : { style: e.target.value, bend: currentTextProps().warp?.bend ?? 50 } }, 'Warp Text'));
+  box.querySelector('[data-tp-bend]').addEventListener('change', (e) => set({ warp: { ...currentTextProps().warp, bend: Number(e.target.value) } }, 'Warp Text'));
+  box.querySelector('[data-tp-offset]')?.addEventListener('change', (e) => set({ onPath: { ...currentTextProps().onPath, offset: Number(e.target.value) } }, 'Type on Path'));
+  box.querySelector('[data-tp-onpath]')?.addEventListener('click', () => typeOnPath());
+  box.querySelector('[data-tp-offpath]')?.addEventListener('click', () => typeOffPath());
+}
+
+function drawStylePreview(cv, st, font) {
+  const props = { content: 'Aa', font, size: 26, bold: false, italic: false, align: 'center', color: [255, 255, 255], x: 48, y: 29, ...styleTextProps(st) };
+  if (props.extrude) props.extrude = { ...props.extrude, depth: Math.min(4, props.extrude.depth / 3) };
+  const r = renderText(props), g = cv.getContext('2d');
+  g.clearRect(0, 0, cv.width, cv.height);
+  const img = new OffscreenCanvas(r.w, r.h);
+  img.getContext('2d').putImageData(new ImageData(r.data, r.w, r.h), 0, 0);
+  const fx = st.fx ? fxFrom(st.fx, DEFAULT_FX) : null;
+  if (fx?.glow?.on) { g.save(); g.shadowColor = `rgb(${fx.glow.color.join(',')})`; g.shadowBlur = 8; g.drawImage(img, r.x, r.y); g.restore(); }
+  if (fx?.stroke?.on) { // a cheap outline for the preview
+    const s = Math.max(1, Math.min(3, fx.stroke.size / 4)), tint = new OffscreenCanvas(r.w, r.h), tg = tint.getContext('2d');
+    tg.drawImage(img, 0, 0); tg.globalCompositeOperation = 'source-in'; tg.fillStyle = `rgb(${fx.stroke.color.join(',')})`; tg.fillRect(0, 0, r.w, r.h);
+    for (let a = 0; a < 8; a++) g.drawImage(tint, r.x + Math.cos(a * Math.PI / 4) * s, r.y + Math.sin(a * Math.PI / 4) * s);
+  }
+  g.drawImage(img, r.x, r.y);
+}
+
+function applyTextStyle(id) {
+  const st = TEXT_STYLES.find((x) => x.id === id);
+  if (!st) return;
+  const fx = st.fx ? fxFrom(st.fx, DEFAULT_FX) : null;
+  const base = { fill: null, extrude: null, caps: false };
+  setTextProps({ ...base, ...styleTextProps(st) }, { fromPanel: true, label: `Text Style: ${st.name}`, fx });
+  flash(activeLayer()?.text || textEdit ? `${st.name} applied — the outline, shadow and glow are a layer style you can fine-tune (double-click the layer)` : `${st.name} will be used for new text`);
+}
+
+async function warpTextDialog() {
+  const l = activeLayer();
+  if (!l?.text) return flash('Select a text layer to warp it');
+  const start = l.text.warp ?? { style: 'arc', bend: 50 };
+  const before = snapshot();
+  engine.beginEdit();
+  const preview = (w) => { const n = findLayer(l.id); n.text = { ...n.text, warp: w.style === 'none' ? null : { style: w.style, bend: Number(w.bend) } }; drawTextLayer(n.id, n.text); viewport.requestDraw(); };
+  const v = await askForm({
+    title: 'Warp Text', values: { ...start },
+    build: (box, values) => {
+      box.innerHTML = `<label class="field choice"><span class="lbl">Style</span><select data-k="style">${TEXT_WARPS.map(([id, n]) => `<option value="${id}">${n}</option>`).join('')}</select></label>
+        <label class="field choice"><span class="lbl">Bend</span><input type="range" min="-100" max="100" data-k="bend"></label>
+        <div class="form-note">The text stays editable — double-click it to change the words, or set the style to None to straighten it.</div>`;
+      bindValues(box, values, () => preview(values));
+      preview(values);
+    },
+  });
+  const n = findLayer(l.id);
+  if (!v) {
+    n.text = { ...n.text, warp: l.text.warp ?? null };
+    const p = engine.endEdit();
+    if (p) { engine.applyPatch(p); engine.freePatch(p); }
+    restore(before);
+    return viewport.requestDraw();
+  }
+  pushCompound('Warp Text', engine.endEdit(), before, snapshot());
+  renderTypePanel();
+}
+
+// Puts the active text (or a new text layer) on the selected path / the active shape layer's outline.
+function typeOnPath() {
+  const l = activeLayer();
+  let path = state.paths.find((p) => p.id === state.activePath)?.path ?? null;
+  let shapeLayer = null;
+  if (!path && l?.shape) { path = l.shape.path; shapeLayer = l; }
+  if (!path) {
+    for (const x of allLayers()) if (x.shape && x.visible) { path = x.shape.path; shapeLayer = x; }
+  }
+  if (!path?.subpaths?.length) return flash('Draw a path with the Pen tool (or a shape) first, then choose Type on Path');
+  const sp = flatten(path)[0], pts = [];
+  if (sp) { for (let i = 0; i + 1 < sp.pts.length; i += 2) pts.push([sp.pts[i], sp.pts[i + 1]]); if (sp.closed && pts.length > 2) pts.push([...pts[0]]); }
+  if (!pts || pts.length < 2) return flash('That path is too short to put text on');
+  if (l?.text) {
+    setTextProps({ onPath: { pts, offset: 0 } }, { fromPanel: true, label: 'Type on Path' });
+    return flash('The text follows the path now — slide it along with the Path slider in the Type tab');
+  }
+  const props = { content: 'Type on a path', ...state.tools.text, color: [...state.fg], x: pts[0][0], y: pts[0][1], onPath: { pts, offset: 0 } };
+  delete props.styleFx;
+  compoundEdit('Type on Path', () => {
+    const id = engine.createLayer();
+    drawTextLayer(id, props);
+    insertLayerAboveActive({ id, name: 'Type on a path', visible: true, opacity: 1, blend: 0, mask: null, text: props, fx: state.tools.text.styleFx ? structuredClone(state.tools.text.styleFx) : null });
+  });
+  if (shapeLayer) flash('Added text along the shape — double-click it to change the words');
+  else flash('Added text along the path — double-click it to change the words');
+}
+
+function typeOffPath() {
+  const l = activeLayer();
+  if (!l?.text?.onPath) return flash('This text is not on a path');
+  const [x, y] = l.text.onPath.pts[0];
+  setTextProps({ onPath: null, x, y }, { fromPanel: true, label: 'Remove from Path' });
+}
+
+// ---- Subathon generator (File › New › Subathon Graphic, or Home › Overlays) ----
+
+let lastSubathon = { ...SUB_DEFAULTS };
+const isSubathonGroup = (n) => isGroup(n) && /^Subathon\b/.test(n.name ?? '');
+
+async function subathonDialog(layout = null) {
+  cancelInteractions();
+  const existing = state.subathon && state.layers.some(isSubathonGroup) ? state.subathon : null;
+  const start = { ...SUB_DEFAULTS, ...lastSubathon, ...(existing ?? {}), ...(layout ? { layout } : {}), makeNew: existing ? 0 : 1 };
+  const v = await askForm({
+    title: existing ? 'Update Subathon Graphic' : 'Subathon Graphic',
+    okLabel: existing ? 'Update' : 'Create',
+    values: start,
+    build: (box, values) => {
+      box.innerHTML = `<div class="sub-dlg"><div class="sub-side">
+          <div class="cr-row"><span>Layout</span><select data-k="layout">${SUB_LAYOUTS.map(([id, n]) => `<option value="${id}">${n}</option>`).join('')}</select></div>
+          <div class="cr-row"><span>Style</span><select data-k="theme">${Object.entries(SUB_THEMES).map(([id, t]) => `<option value="${id}">${t.name}</option>`).join('')}</select>
+            <input type="color" data-accent title="Accent color"><button type="button" class="btn link" data-accent-reset title="Use the style's own accent">reset</button></div>
+          <div class="cr-row"><span>Title</span><input type="text" data-k="title" maxlength="40"></div>
+          <div class="cr-row"><span>Count</span><input type="number" data-k="current" min="0" style="width:90px"><input type="text" data-k="unit" maxlength="16" style="width:90px" title="subs, bits, $, gifted subs…"></div>
+          <label class="sub-lbl">Goals <i>— one per line: number, then the reward</i><textarea data-k="goals" rows="6"></textarea></label>
+          <div class="cr-row" data-only="timer overlay"><span>Timer</span><input type="text" data-k="timer" maxlength="16" style="width:120px"></div>
+          <label class="sub-lbl" data-only="timer rules overlay">What adds time <i>— e.g. 1 sub = +5 min</i><textarea data-k="rules" rows="4"></textarea></label>
+          <label class="check"><input type="checkbox" data-k="tickDone"> <span>Tick off goals that are reached</span></label>
+          <label class="check"><input type="checkbox" data-k="showCount"> <span>Show the count under the list</span></label>
+          ${existing ? '<label class="check"><input type="checkbox" data-k="makeNew"> <span>Make a new document instead of updating this one</span></label>' : ''}
+        </div><div class="sub-prev"><canvas width="420" height="420"></canvas><div class="form-note" data-sub-note></div></div></div>`;
+      const cv = box.querySelector('canvas'), note = box.querySelector('[data-sub-note]'), acc = box.querySelector('[data-accent]');
+      const draw = () => {
+        values.current = Math.max(0, Number(values.current) || 0);
+        const t = subathonTemplate(values);
+        const k = Math.min(420 / t.w, 420 / t.h);
+        cv.width = Math.round(t.w * k); cv.height = Math.round(t.h * k);
+        drawTemplatePreview(t, cv);
+        const goals = parseGoals(values.goals), p = subProgress(goals, values.current);
+        note.textContent = `${t.w} × ${t.h} · ${goals.length} goal${goals.length === 1 ? '' : 's'}, ${p.done.length} reached${p.next ? ` · next: ${p.next.text} at ${p.next.at}` : ''}`;
+        box.querySelectorAll('[data-only]').forEach((el) => { el.hidden = !el.dataset.only.split(' ').includes(values.layout); });
+        acc.value = values.accent || (SUB_THEMES[values.theme] ?? SUB_THEMES.neon).accent;
+      };
+      bindValues(box, values, draw);
+      acc.addEventListener('input', () => { values.accent = acc.value; draw(); });
+      box.querySelector('[data-accent-reset]').addEventListener('click', () => { values.accent = ''; draw(); });
+      draw();
+    },
+  });
+  if (!v) return;
+  const { makeNew, ...opts } = v;
+  opts.current = Math.max(0, Number(opts.current) || 0);
+  lastSubathon = { ...opts };
+  const t = subathonTemplate(opts);
+  if (existing && !makeNew) return updateSubathon(t, opts);
+  await targetTab();
+  hideHome();
+  const shapes = [], texts = [];
+  newDocument(t.w, t.h, {
+    name: t.name, firstLabel: 'New Subathon Graphic', background: 'transparent',
+    build: () => { const g = newGroupNode(templateNodes(t, shapes, texts)); g.name = t.name; return [g]; },
+  });
+  for (const n of shapes) drawShapeLayer(n.id, n.shape);
+  for (const n of texts) drawTextLayer(n.id, n.text);
+  state.subathon = opts;
+  state.active = state.layers[0].id;
+  syncEngineLayers();
+  viewport.flush();
+  renderLayers();
+  flash(`${t.name}: change the count or goals any time with File › Subathon Graphic (send it to Metrr Studio as Live and the stream updates too)`);
+}
+
+// Rebuild the generated group in place (undoable); other layers are left alone.
+function updateSubathon(t, opts) {
+  const resized = t.w !== engine.width || t.h !== engine.height;
+  if (resized && t.w * t.h > engine.width * engine.height * 4) return flash('That layout is much bigger than this document — tick "Make a new document"');
+  const shapes = [], texts = [];
+  compoundEdit('Update Subathon', () => {
+    const i = state.layers.findIndex(isSubathonGroup);
+    const g = newGroupNode(templateNodes(t, shapes, texts));
+    g.name = t.name;
+    const old = state.layers[i];
+    if (old) { g.visible = old.visible; g.opacity = old.opacity; g.blend = old.blend; g.fx = old.fx; state.layers.splice(i, 1, g); } else state.layers.push(g);
+    state.active = g.id;
+    state.subathon = opts;
+    syncEngineLayers();
+    for (const n of shapes) drawShapeLayer(n.id, n.shape);
+    for (const n of texts) drawTextLayer(n.id, n.text);
+  });
+  if (resized) flash(`Updated — the new layout is ${t.w} × ${t.h}; use Image › Canvas Size if it doesn't fit`);
+  else flash(state.links?.length ? 'Updated — linked copies in Metrr Studio / Cutline update too' : 'Subathon graphic updated');
+  viewport.requestDraw();
+  if (state.links?.length) updateLinks({ reason: 'edit' });
+}
+
 // Build a template into the current (or a new) tab, as real, editable layers.
 async function newFromTemplate(id) {
   const t = TEMPLATES.find((x) => x.id === id);
@@ -1331,22 +2434,7 @@ async function newFromTemplate(id) {
   const shapes = [], texts = [];
   newDocument(t.w, t.h, {
     name: t.name, firstLabel: 'New from Template', background: 'transparent',
-    build: () => t.layers.map((L) => {
-      const id = engine.createLayer();
-      const node = pixelNode(id, L.name ?? (L.k === 'text' ? layerNameFor(L.content) : 'Layer'), {
-        opacity: L.opacity ?? 1, fx: fxFrom(L.fx, DEFAULT_FX),
-      });
-      if (L.k === 'grad') engine.gradient(id, { x0: L.from[0], y0: L.from[1], x1: L.to[0], y1: L.to[1], type: 0, c0: [...rgbHex(L.c0), 255], c1: [...rgbHex(L.c1), 255], dither: true });
-      else if (L.k === 'fill') engine.fill(id, rgbHex(L.color));
-      else if (L.k === 'shape') {
-        node.shape = { path: geoPath(L.geo), fill: L.fill ? rgbHex(L.fill) : null, stroke: L.stroke ? { color: rgbHex(L.stroke.color), width: L.stroke.width } : null };
-        shapes.push(node);
-      } else if (L.k === 'text') {
-        node.text = textProps(L);
-        texts.push(node);
-      }
-      return node;
-    }),
+    build: () => templateNodes(t, shapes, texts),
   });
   for (const n of shapes) drawShapeLayer(n.id, n.shape);
   for (const n of texts) drawTextLayer(n.id, n.text);
@@ -1374,6 +2462,7 @@ function bindHome() {
     if (b.dataset.home === 'clear-recent') { await api.recentRemove?.(null); return renderHomeRecent(); }
     if (b.dataset.group) { homePrefs.group = b.dataset.group; saveHomePrefs(); return renderHomeTemplates(); }
     if (b.dataset.template) return newFromTemplate(b.dataset.template);
+    if (b.dataset.subathon) return subathonDialog(b.dataset.subathon);
     if (b.dataset.size) {
       const [w, h] = b.dataset.size.split('x').map(Number);
       await targetTab();
@@ -1501,6 +2590,8 @@ const copyLayer = (l) => ({
   text: l.text ? { ...l.text, color: [...l.text.color] } : null,
   shape: l.shape ? structuredClone(l.shape) : null,
   fx: l.fx ? structuredClone(l.fx) : null,
+  ...(l.smart ? { smart: structuredClone(l.smart) } : {}),
+  ...(l.artboard ? { artboard: { ...l.artboard } } : {}),
   ...(l.adj ? { adj: structuredClone(l.adj) } : {}),
   ...(l.children ? { children: l.children.map(copyLayer) } : {}),
 });
@@ -2009,6 +3100,11 @@ function requireSelection() {
 function ensureRaster() {
   if (editingMask()) return true;
   const l = activeLayer();
+  if (l.smart) {
+    layerEdit('Rasterize Smart Object', () => { activeLayer().smart = null; });
+    flash('The Smart Object was turned into ordinary pixels so it can be edited this way (Edit › Undo brings it back)');
+    return true;
+  }
   if (!l.text && !l.shape) return true;
   const what = l.text ? 'text' : 'shape';
   layerEdit(l.text ? 'Rasterize Type' : 'Rasterize Shape', () => { activeLayer().text = null; activeLayer().shape = null; });
@@ -2019,6 +3115,7 @@ function ensureRaster() {
 
 function adjust(kind) {
   if (!requireVisibleLayer()) return;
+  if (activeLayer()?.smart && !editingMask()) return addSmartFilter(kind);
   const mask = editingMask();
   if (mask && kind !== 'blur') return flash('That works on pixels — click the layer thumbnail to edit pixels');
   if (!mask && !isPixels(activeLayer())) return flash('Select a pixel layer first');
@@ -2064,6 +3161,7 @@ function filterCommand(name) {
   if (name === 'last') return runLastFilter(false);
   if (name === 'last-dialog') return runLastFilter(true);
   if (QUICK_FILTERS[name]) {
+    if (activeLayer()?.smart && !editingMask() && requireVisibleLayer()) return addSmartFilter(name, true);
     if (!filterReady()) return;
     lastFilter = { quick: name };
     record({ cmd: `filter-${name}` });
@@ -2112,7 +3210,7 @@ async function runCommand(cmd) {
   if (VIEW_COMMAND_SET.has(cmd) || cmd.startsWith('snap-to-')) return viewCommand(cmd);
   if (RECORDABLE.has(cmd) && !tf) record({ cmd });
   if ((cmd === 'fill-fg' || cmd === 'fill-bg') && !editingMask()) record({ fill: [...(cmd === 'fill-fg' ? state.fg : state.bg)] });
-  if (['cut', 'fill-fg', 'fill-bg', 'clear', 'adj-invert', 'adj-desaturate', 'defringe', 'matte-black', 'matte-white', 'free-transform', 'layer-via-cut'].includes(cmd) && !tf) ensureRaster();
+  if (['cut', 'fill-fg', 'fill-bg', 'clear', 'adj-invert', 'adj-desaturate', 'defringe', 'matte-black', 'matte-white', 'free-transform', 'layer-via-cut'].includes(cmd) && !tf && !(cmd === 'free-transform' && activeLayer()?.smart)) ensureRaster();
   if (tf && !VIEW_COMMANDS.includes(cmd)) {
     if (cmd === 'undo') return cancelTransform();
     if (cmd === 'free-transform') return;
@@ -2211,6 +3309,22 @@ async function runCommand(cmd) {
     case 'mask-load-sel': return loadSelectionFromMask();
     case 'select-all': return pixelEdit('Select All', () => engine.selectAll());
     case 'select-subject': return selectSubject();
+    case 'type-panel': return showTab('type');
+    case 'type-warp': return warpTextDialog();
+    case 'type-on-path': return typeOnPath();
+    case 'type-off-path': return typeOffPath();
+    case 'artboard-new': return newArtboardDialog();
+    case 'artboard-options': return artboardOptions();
+    case 'export-as': return exportAsDialog();
+    case 'export-pdf': return exportPdfDialog();
+    case 'smart-convert': return convertToSmart();
+    case 'smart-edit': return editSmartContents(state.active);
+    case 'smart-replace': return replaceSmartContents();
+    case 'smart-rasterize': return rasterizeSmart();
+    case 'smart-export': return exportSmartContents();
+    case 'smart-copy': return newSmartViaCopy();
+    case 'smart-filters-toggle': return toggleSmartFilters();
+    case 'subathon': return subathonDialog();
     case 'preferences': return openPreferences();
     case 'tour': return startTour();
     case 'tips-toggle': prefs.tips = !prefs.tips; savePrefs(); api.setMenuChecks?.({ 'tips-toggle': prefs.tips }); return flash(prefs.tips ? 'Tool tips on' : 'Tool tips off');
@@ -2540,7 +3654,7 @@ async function transformCommand(cmd) {
   const op = TF_OPS[cmd];
   if (!tf) {
     if (op) record({ cmd });
-    ensureRaster();
+    if (!activeLayer()?.smart) ensureRaster(); // Smart Objects transform their contents instead
     await startTransform();
     if (!tf) return;
     if (op) { // from the menu with no transform open: do it straight away, like Photoshop
@@ -2580,14 +3694,16 @@ function renderTextOptions(el) {
   const align = ['left', 'center', 'right'].map((a) => `<button class="tbtn ${t.align === a ? 'on' : ''}" data-align="${a}" title="Align ${a}">
       <svg viewBox="0 0 16 16"><path d="M2 3h12v1.5H2zm${a === 'left' ? '0' : a === 'center' ? '2' : '4'} 3h8v1.5H${a === 'left' ? '2' : a === 'center' ? '4' : '6'}zM2 9h12v1.5H2zm${a === 'left' ? '0' : a === 'center' ? '2' : '4'} 3h8v1.5H${a === 'left' ? '2' : a === 'center' ? '4' : '6'}z"/></svg></button>`).join('');
   el.innerHTML = `<span class="opt"><span class="tool-name">Type</span></span>
-    <select class="opt-select" data-t="font">${fonts.map((f) => `<option ${f === t.font ? 'selected' : ''}>${f}</option>`).join('')}</select>
+    <button class="btn font-pick" data-font-pick title="Font — previews, search and favorites" style="font-family:'${escapeHtml(t.font)}', system-ui">${escapeHtml(t.font)} ▾</button>
     <label class="opt"><input type="number" data-t="size" min="1" max="2000" value="${t.size}">px</label>
     <span class="tgroup"><button class="tbtn ${t.bold ? 'on' : ''}" data-toggle="bold" title="Bold"><b>B</b></button><button class="tbtn ${t.italic ? 'on' : ''}" data-toggle="italic" title="Italic"><i>I</i></button></span>
     <span class="tgroup">${align}</span>
     <label class="opt" title="Text color">Color <input type="color" data-t="color" value="${hex(t.color)}"></label>
+    <button class="btn" data-text-panel title="Character, Paragraph, text styles, warp and type on a path">Type panel…</button>
     <span class="hint">${TOOLS.text.hint}</span>`;
   const set = (k, v) => setTextProp(k, v);
-  el.querySelector('[data-t="font"]').addEventListener('change', (e) => { set('font', e.target.value); e.target.blur(); });
+  el.querySelector('[data-font-pick]').addEventListener('click', (e) => openFontPicker(e.currentTarget, (f) => set('font', f)));
+  el.querySelector('[data-text-panel]').addEventListener('click', () => showTab('type'));
   el.querySelector('[data-t="size"]').addEventListener('change', (e) => { const v = Math.round(Number(e.target.value)); if (v >= 1) set('size', Math.min(2000, v)); });
   el.querySelector('[data-t="color"]').addEventListener('input', (e) => set('color', fromHex(e.target.value)));
   el.querySelectorAll('[data-toggle]').forEach((b) => b.addEventListener('click', () => set(b.dataset.toggle, !currentTextProps()[b.dataset.toggle])));
@@ -2595,23 +3711,35 @@ function renderTextOptions(el) {
 }
 
 // Apply a text property: to the open editor (live), the active text layer (with undo), or the defaults.
-function setTextProp(key, value) {
+function setTextProp(key, value) { setTextProps({ [key]: value }); }
+
+// Apply text properties: to the open editor (live), the active text layer (with undo), or the
+// defaults for new text. { label, fx } also sets a layer style (text style presets).
+function setTextProps(patch, { label = 'Change Type', fx, fromPanel = false } = {}) {
   if (textEdit) {
-    textEdit.props[key] = value;
+    Object.assign(textEdit.props, patch);
     textEdit.editor.position();
-    textEdit.editor.el.focus();
-  } else if (activeLayer()?.text && state.tool === 'text') {
-    compoundEdit('Change Type', () => {
+    if (fx !== undefined) textEdit.pendingFx = fx;
+    if (!fromPanel) textEdit.editor.el.focus();
+  } else if (activeLayer()?.text && (state.tool === 'text' || fromPanel)) {
+    compoundEdit(label, () => {
       const l = activeLayer();
-      l.text = { ...l.text, [key]: value };
+      l.text = { ...l.text, ...patch };
+      if (fx !== undefined) l.fx = fx;
       drawTextLayer(l.id, l.text);
     });
-  } else if (key === 'color') {
-    state.fg = value;
+    if (fx !== undefined) refreshEffects();
+  } else if ('color' in patch) {
+    state.fg = patch.color;
     updateSwatches();
   }
-  if (key !== 'color') state.tools.text[key] = value;
+  const targeted = !!(textEdit || activeLayer()?.text);
+  const { color, onPath, ...defaults } = patch;
+  if (targeted) for (const k of ['warp', 'fill', 'extrude', 'caps', 'underline', 'strike']) delete defaults[k]; // looks stay with that layer
+  Object.assign(state.tools.text, defaults);
+  if (fx !== undefined && !targeted) state.tools.text.styleFx = fx;
   renderToolOptions();
+  renderTypePanel();
 }
 
 function renderToolOptions() {
@@ -4257,7 +5385,7 @@ function drawTextLayer(id, props) {
 function textLayerAt(p) {
   for (const l of allLayers().reverse()) {
     if (!l.text || !l.visible) continue;
-    const b = textBounds(l.text);
+    const b = paintedBounds(l.text) ?? textBounds(l.text);
     if (p.x >= b.x - 4 && p.x <= b.x + b.w + 4 && p.y >= b.y - 4 && p.y <= b.y + b.h + 4) return l;
   }
   return null;
@@ -4292,7 +5420,9 @@ function commitText() {
   const te = textEdit;
   textEdit = null;
   te.editor.destroy();
-  const props = { ...te.props, content: te.props.content.replace(/\s+$/, '') };
+  const { styleFx, ...rest } = te.props;
+  const props = { ...rest, content: te.props.content.replace(/\s+$/, '') };
+  const newFx = te.pendingFx !== undefined ? te.pendingFx : te.isNew && styleFx ? structuredClone(styleFx) : undefined;
   if (!props.content.trim()) {
     if (te.isNew) engine.destroyLayer(te.id);
     else {
@@ -4304,12 +5434,14 @@ function commitText() {
   if (te.isNew) {
     compoundEdit('Type Layer', () => {
       drawTextLayer(te.id, props);
-      insertLayerAboveActive({ id: te.id, name: layerNameFor(props.content), visible: true, opacity: 1, blend: 0, mask: null, text: props });
+      insertLayerAboveActive({ id: te.id, name: layerNameFor(props.content), visible: true, opacity: 1, blend: 0, mask: null, text: props, fx: newFx ?? null });
     });
-  } else if (JSON.stringify(props) !== te.original) {
+    if (newFx) refreshEffects();
+  } else if (JSON.stringify(props) !== te.original || newFx !== undefined) {
     compoundEdit('Edit Type', () => {
       const l = findLayer(te.id);
       l.text = props;
+      if (newFx !== undefined) l.fx = newFx;
       l.name = layerNameFor(props.content);
       drawTextLayer(te.id, props);
     });
@@ -4483,7 +5615,7 @@ function drawCropOverlay(ctx) {
 // ---- Whole-document changes ----
 
 function shiftText(l, dx, dy) {
-  if (l.text) l.text = { ...l.text, x: l.text.x + dx, y: l.text.y + dy };
+  if (l.text) l.text = { ...l.text, x: l.text.x + dx, y: l.text.y + dy, ...(l.text.onPath ? { onPath: { ...l.text.onPath, pts: l.text.onPath.pts.map(([x, y]) => [x + dx, y + dy]) } } : {}) };
   if (l.shape) l.shape = { ...l.shape, path: translatePath(l.shape.path, dx, dy) };
 }
 
@@ -4510,6 +5642,8 @@ function deriveDocument(label, w, h, inv, opts = {}, updateLayer) {
   }
   state.viewMask = null;
   if (updateLayer) allLayers().forEach(updateLayer);
+  const F = forwardOf(inv);
+  for (const l of allLayers()) if (l.smart && F) l.smart = { ...l.smart, xf: xfThrough(smartXf(l), l.smart.box, F) };
   for (const l of allLayers()) if (l.off) l.off = null;
   for (const plan of plans) { // hidden pixels: what's still outside, and what came back in
     const l = findLayer(plan.id);
@@ -4517,6 +5651,8 @@ function deriveDocument(label, w, h, inv, opts = {}, updateLayer) {
     l.off = plan.off;
     if (plan.inside) paintImageOver(plan.id, plan.inside);
   }
+  // Smart Objects are redrawn from their contents, so they stay sharp (filters can't run here: they keep the resampled pixels)
+  for (const l of allLayers()) if (l.smart && !l.smart.filters?.some((f) => f.on)) { try { renderSmartPixels(l); } catch (err) { console.warn('smart redraw', err); } }
   const after = snapshot();
   const swapTo = (snap) => {
     engine.swapDocument(handle);
@@ -4542,7 +5678,7 @@ function rotateCanvas(kind) {
     'flip-v': [W, H, [1, 0, 0, 0, -1, H], 'Flip Canvas Vertical'],
   };
   const [w, h, inv, label] = maps[kind];
-  deriveDocument(label, w, h, inv, {}, rasterizeText);
+  deriveDocument(label, w, h, inv, {}, (l) => { if (!l.smart) rasterizeText(l); });
 }
 
 // ---- Trim to Content ----
@@ -4678,7 +5814,7 @@ async function imageSizeDialog() {
   const kx = v.w / W, ky = v.h / H, k = Math.sqrt(kx * ky);
   const ss = Math.min(4, Math.max(1, Math.ceil(Math.max(1 / kx, 1 / ky))));
   deriveDocument('Image Size', v.w, v.h, [1 / kx, 0, 0, 0, 1 / ky, 0], { resample: ss }, (l) => {
-    if (l.text) l.text = { ...l.text, x: l.text.x * kx, y: l.text.y * ky, size: Math.max(1, Math.round(l.text.size * k * 10) / 10) };
+    if (l.text) l.text = { ...l.text, x: l.text.x * kx, y: l.text.y * ky, size: Math.max(1, Math.round(l.text.size * k * 10) / 10), ...(l.text.onPath ? { onPath: { ...l.text.onPath, pts: l.text.onPath.pts.map(([x, y]) => [x * kx, y * ky]) } } : {}), ...(l.text.extrude ? { extrude: { ...l.text.extrude, depth: l.text.extrude.depth * k } } : {}) };
     if (l.shape) l.shape = { ...l.shape, path: mapPath(l.shape.path, (x, y) => [x * kx, y * ky]), stroke: l.shape.stroke && { ...l.shape.stroke, width: l.shape.stroke.width * k } };
     if (l.fx) {
       const f = structuredClone(l.fx);
@@ -4700,6 +5836,20 @@ async function startTransform() {
   tfPending = true;
   try {
     engine.beginEdit();
+    if (layer.smart && smartContents(layer)) { // the stored contents are transformed, never the pixels on screen
+      const before = snapshot(), c = smartContents(layer);
+      const bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(c.data), c.w, c.h));
+      engine.setVisible(layer.id, false);
+      viewport.antsHidden = true;
+      document.body.classList.add('transforming');
+      const ft = new FreeTransform({ viewport, bitmap, box: layer.smart.box, opacity: layer.opacity });
+      Object.assign(ft, structuredClone(smartXf(layer)));
+      tf = { ft, layerId: layer.id, floatId: null, selBox: null, before, hadOff: false, smart: true, start: JSON.stringify(captureXf(ft)) };
+      renderToolOptions();
+      updateCursor();
+      viewport.requestDraw();
+      return;
+    }
     let floatId = null, srcId = layer.id, selBox = null;
     if (engine.hasSelection) {
       // Lift the selected pixels; they are dropped back (transformed) on apply.
@@ -4747,6 +5897,7 @@ function endTransformUI(t) {
 function applyTransform() {
   if (!tf) return;
   const t = tf;
+  if (t.smart) return applySmartTransform(t);
   if (t.ft.isIdentity) return cancelTransform();
   tf = null;
   const ft = t.ft, inv = ft.engineMap(), box = ft.destBox(), ss = ft.supersample();
@@ -4994,9 +6145,12 @@ function finishMove() {
     }
     return;
   }
-  const textLayers = d.floatId === null ? d.layerIds.map(findLayer).filter((l) => l?.text || l?.shape) : [];
-  if (textLayers.length || offChanged) { // keep text and shapes editable: move their anchors too
-    for (const t of textLayers) shiftText(t, d.dx, d.dy);
+  const textLayers = d.floatId === null ? d.layerIds.map(findLayer).filter((l) => l?.text || l?.shape || l?.smart) : [];
+  if (textLayers.length || offChanged) { // keep text, shapes and Smart Objects editable: move their anchors too
+    for (const t of textLayers) {
+      shiftText(t, d.dx, d.dy);
+      if (t.smart) t.smart = { ...t.smart, xf: xfShift(smartXf(t), t.smart.box, d.dx, d.dy) };
+    }
     return pushCompound('Move', engine.endEdit(), d.before, snapshot());
   }
   commitPixels('Move');
@@ -5055,6 +6209,7 @@ function drawRetouchOverlay(ctx) {
 function drawOverlay(ctx) {
   drawHiddenDuringMove(ctx);
   drawViewDecor(ctx);
+  drawArtboardLabels(ctx);
   const dashed = () => {
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
@@ -5677,6 +6832,7 @@ function showTab(name) {
   document.querySelectorAll('#dock .tabs button').forEach((b) => b.classList.toggle('on', b.dataset.tab === name));
   document.querySelectorAll('#dock .tab-pane').forEach((p) => { p.hidden = p.dataset.pane !== name; });
   if (name === 'channels') renderChannels();
+  if (name === 'type') renderTypePanel();
 }
 
 function renderActions() {
@@ -6404,6 +7560,8 @@ function bindCanvas() {
     if (animPlay) stopPlayback();
     if (drag) return;
     canvas.focus();
+    const board = !tf && e.button === 0 && artboardLabelAt(e);
+    if (board) { setActive(board.id, false); renderLayers(); viewport.requestDraw(); return; }
     const local = viewport.toLocal(e.clientX, e.clientY);
     const p = viewport.toDoc(e.clientX, e.clientY);
 
@@ -6967,6 +8125,16 @@ function renderLayers() {
         setActive(layer.id, false);
       });
       thumbEl = thumb;
+      if (layer.smart) {
+        thumbEl = document.createElement('span');
+        thumbEl.className = 'thumb-box';
+        const badge = document.createElement('span');
+        badge.className = 'smart-badge';
+        badge.innerHTML = ICON_SMART;
+        thumbEl.append(thumb, badge);
+        thumb.title = 'Smart Object — double-click to edit its contents';
+        thumb.addEventListener('dblclick', () => editSmartContents(layer.id));
+      }
       if (layer.text) {
         thumbEl = document.createElement('span');
         thumbEl.className = 'thumb-box';
@@ -7007,6 +8175,7 @@ function renderLayers() {
     if (layer.blend && !(group && layer.blend === PASS_THROUGH)) meta.push(BLEND_MODES[layer.blend][1]);
     if (layer.opacity < 1) meta.push(`${Math.round(layer.opacity * 100)}%`);
     if (hasEffects(layer.fx)) meta.push('fx');
+    if (layer.smart) meta.push(smartLabel(layer.smart));
     if (group) meta.push(`${layer.children.length} item${layer.children.length === 1 ? '' : 's'}`);
     label.innerHTML = `<div class="name-text"></div>${meta.length ? `<div class="meta">${meta.join(' · ')}</div>` : ''}`;
     label.firstChild.textContent = layer.name;
@@ -7042,6 +8211,7 @@ function renderLayers() {
       dropLayer(moving, layer, where);
     });
     list.append(li);
+    if (layer.smart?.filters?.length) list.append(smartFilterRows(layer, depth));
   }
 
   const a = activeLayer();
@@ -7131,6 +8301,7 @@ function bindLayersPanel() {
 
 function renderHistory() {
   renderChannels();
+  renderTypePanel();
   const list = $('#history-list');
   list.innerHTML = '';
   const items = [{ label: state.firstLabel }, ...history.entries];

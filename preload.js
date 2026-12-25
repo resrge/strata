@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('strata', {
   appInfo: () => ipcRenderer.invoke('app:info'),
   reportOpen: (url) => ipcRenderer.invoke('report:open', url),
   reportSave: (text) => ipcRenderer.invoke('report:save', text),
+  saveMany: (files) => ipcRenderer.invoke('file:saveMany', files),
   // Strata Link (Send to Metrr Studio / Cutline)
   linkWrite: (id, manifest, bytes) => ipcRenderer.invoke('link:write', id, manifest, bytes),
   linkForget: (id) => ipcRenderer.invoke('link:forget', id),

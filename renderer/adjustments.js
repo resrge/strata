@@ -543,7 +543,7 @@ export function openAdjustment(kind, ctx) {
     timer = setTimeout(apply, def.heavy ? 150 : 16);
   };
 
-  $('#adj-title').textContent = def.title + (ctx.mask ? ' (Layer Mask)' : live ? ' (Adjustment Layer)' : '');
+  $('#adj-title').textContent = def.title + (ctx.mask ? ' (Layer Mask)' : ctx.titleNote ?? (live ? ' (Adjustment Layer)' : ''));
   const histCanvas = $('#adj-histogram');
   histCanvas.hidden = !def.histogram;
   if (def.histogram) drawHistogram(engine.histogram(ctx.histogramId ?? layerId));

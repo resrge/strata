@@ -27,9 +27,21 @@ For each linked graphic (id = a UUID):
   "animated": false, "frames": 1, "durationMs": 0, "loop": true,
   "strataFile": "C:\\Users\\…\\Starting Soon.strata",   // null if the document was never saved
   "updated": "2026-12-13T14:02:11.000Z",
-  "linked": true                 // false after "Stop linking": keep the last picture, expect no more changes
+  "linked": true,                // false after "Stop linking": keep the last picture, expect no more changes
+  "subathon": { … },             // (Strata 0.21+) only for a Subathon graphic: the generator's settings
+  "liveSubathon": false          // true when it was sent as a Live Subathon
 }
 ```
+
+### Live Subathon (Strata 0.21, Metrr Studio 0.23)
+
+A document made with File › Subathon Graphic carries its generator settings in `subathon`:
+`{ layout, theme, accent, title, unit, current, goals, timer, rules, tickDone, showCount }`.
+Metrr offers such a link as **Strata Live Subathon** as well as the picture: a community page
+(`app/widgets/strata-subathon.js`, built from Strata's `renderer/subathon.js` by
+`tools/build-metrr-subathon.mjs`) draws the same graphic with `timer` taken from Metrr's subathon
+timer and `current` from its sub / bit / follow counts. When the manifest's `rev` goes up, Metrr
+takes the new settings; the PNG stays the fallback for everything else.
 
 Each update is a **new file name**, so an app that caches by path (Metrr's engine keys sources by their settings, Cutline by media path) sees a new path and loads it fresh. Strata writes the picture first and the manifest second, each to a `.tmp` name renamed into place, so once a manifest names a file, that file is complete. It keeps the current picture and the one before it, and removes older ones about 10 seconds after an update.
 

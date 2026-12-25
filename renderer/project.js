@@ -14,12 +14,16 @@
 //                             then its mask tiles (tileSize² bytes each), then (version 4) its
 //                             pixels outside the canvas: off = { x, y, w, h }, w·h·4 bytes RGBA
 //
+//   smart contents            (version 5) after all layers: for each header.smart entry
+//                             { cid, w, h, docLen, … } its w·h·4 bytes RGBA, then docLen bytes
+//                             (an embedded .strata document, or nothing)
+//
 // Version 1 (no masks) and 2 (no groups) files still open.
 //
 // Empty tiles are simply not stored, so sparse layers stay small.
 
 const MAGIC = 'STRATA01';
-const FORMAT_VERSION = 4;
+const FORMAT_VERSION = 5;
 
 async function gzip(blob) {
   const stream = blob.stream().pipeThrough(new CompressionStream('gzip'));
@@ -34,7 +38,7 @@ async function gunzip(bytes) {
 export const isProjectFile = (name, bytes) =>
   /\.strata$/i.test(name) || (bytes && bytes[0] === 0x1f && bytes[1] === 0x8b);
 
-export async function encodeProject(engine, layers, { paths = [], guides = [], ppi = 72, anim = null, links = [] } = {}) {
+export async function encodeProject(engine, layers, { paths = [], guides = [], ppi = 72, anim = null, links = [], subathon = null, smart = null, artboards = null } = {}) {
   const tileCount = engine.tileCount;
   const parts = [];
   const header = {
@@ -49,6 +53,9 @@ export async function encodeProject(engine, layers, { paths = [], guides = [], p
     ppi,    // resolution, for rulers in physical units
     anim,   // frame animation: { frames: [{ delay ms, hidden: [layer ids] }], current } or null
     links,  // Strata Link: graphics sent to Metrr Studio / Cutline [{ id, target, name, mode }]
+    subathon, // Subathon generator settings, so File › Update Subathon Graphic can rebuild it
+    artboards, // [{ id, name, x, y, w, h, bg }] or null
+    smart: [], // Smart Object contents (see the layout above)
   };
   const encode = (l) => {
     const entry = { name: l.name, visible: l.visible, opacity: l.opacity, blend: l.blend, tiles: [] };
@@ -58,6 +65,9 @@ export async function encodeProject(engine, layers, { paths = [], guides = [], p
     if (l.kind) entry.kind = l.kind;
     if (l.adj) entry.adj = l.adj;
     if (l.kind === 'group') entry.collapsed = !!l.collapsed;
+    if (l.smart) entry.smart = l.smart;
+    if (l.artboard) entry.artboard = l.artboard;
+    if (l.abBg) entry.abBg = true;
     for (let t = 0; t < tileCount; t++) {
       const data = engine.readTile(l.id, t);
       if (!data) continue;
@@ -81,6 +91,17 @@ export async function encodeProject(engine, layers, { paths = [], guides = [], p
     return entry;
   };
   header.layers = layers.map(encode);
+  // Smart Object contents used by these layers (smart: Map cid -> contents)
+  const used = new Set();
+  const walkUsed = (list) => { for (const l of list) { if (l.smart) used.add(l.smart.cid); if (l.children) walkUsed(l.children); } };
+  walkUsed(layers);
+  for (const cid of used) {
+    const c = smart?.get(cid);
+    if (!c) continue;
+    header.smart.push({ cid, w: c.w, h: c.h, name: c.name ?? '', docLen: c.doc?.length ?? 0, docCrop: c.docCrop ?? null });
+    parts.push(new Uint8Array(c.data.buffer, c.data.byteOffset, c.data.byteLength));
+    if (c.doc?.length) parts.push(c.doc);
+  }
   const json = new TextEncoder().encode(JSON.stringify(header));
   const prefix = new Uint8Array(12);
   prefix.set(new TextEncoder().encode(MAGIC), 0);
@@ -118,9 +139,18 @@ export async function decodeProject(fileBytes) {
     }
   };
   walk(header.layers);
+  const smart = new Map();
+  for (const s of header.smart ?? []) {
+    const n = s.w * s.h * 4;
+    if (pos + n + s.docLen > bytes.length) break;
+    smart.set(s.cid, { w: s.w, h: s.h, name: s.name, docCrop: s.docCrop ?? null,
+      data: new Uint8ClampedArray(bytes.slice(pos, pos + n).buffer), doc: s.docLen ? bytes.slice(pos + n, pos + n + s.docLen) : null });
+    pos += n + s.docLen;
+  }
   if (pos > bytes.length) throw new Error('The project file is incomplete.');
   return {
     header,
+    smart,
     tileBytes,
     readTile: (i, k) => bytes.subarray(offsets[i] + k * tileBytes, offsets[i] + (k + 1) * tileBytes),
     readMaskTile: (i, k) => bytes.subarray(maskOffsets[i] + k * maskBytes, maskOffsets[i] + (k + 1) * maskBytes),
